@@ -177,6 +177,15 @@ egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "f5025284
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
+# Local build only: the ProRes decoder lives in craft-libs (craft-video), and its fix for alpha in the
+# last macroblock row (commit e9276613d2f2 on the local craft-libs branch mystic/prores-4444-decode,
+# which is rev a4db7995 plus that one commit) is not merged upstream. The path is a checkout of that
+# branch beside this worktree. craft-media is listed too so craft-video and every other craft crate
+# share one copy of its types. Remove this section once the workspace `rev` contains the fix.
+[patch."https://github.com/storytold/craft-libs"]
+craft-video = { path = "../craft-libs-prores-fix/crates/video" }
+craft-media = { path = "../craft-libs-prores-fix/crates/media" }
+
 # cl's app mode (craft-libs docs/development.md, "App workspaces"): every command selects these packages,
 # so egui, eframe and the craft crates resolve to one feature set and build once per target dir.
 [workspace.metadata.cl]
