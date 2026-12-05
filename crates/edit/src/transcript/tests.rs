@@ -491,6 +491,105 @@ fn you_know_is_a_filler_unless_it_is_part_of_the_sentence() {
     }
 }
 
+/// `said`, with a pause of a second before each word marked `|`.
+fn said_with_pauses(text: &str) -> Vec<SeqWord> {
+    let mut t = 0.0;
+    let mut out = Vec::new();
+    for w in text.split_whitespace() {
+        if w == "|" {
+            t += 1.0;
+            continue;
+        }
+        let mut x = said(w).remove(0);
+        (x.start, x.end, x.index) = (s(t), s(t + 0.2), out.len());
+        out.push(x);
+        t += 0.25;
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // each case lists the word ranges it expects
+fn so_is_a_filler_where_it_is_a_habit() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for (text, want) in [
+        ("So, I grew up here.", vec![0..1]),
+        ("So I think it works.", vec![0..1]),
+        ("Yes. So we left early.", vec![1..2]),
+        ("It was, so, fine.", vec![2..3]),
+        ("We tried and so.", vec![3..4]),
+        ("So yeah.", vec![0..1]),
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), want, "{text}");
+    }
+    // on its own between pauses
+    assert_eq!(find_fillers(&said_with_pauses("we went | so | then it rained"), &defaults), vec![2..3]);
+}
+
+#[test]
+fn so_that_and_so_good_are_not_fillers() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for text in [
+        "I left so that she could rest.",
+        "It was so good.",
+        "So good to see you.",
+        "So much fun.",
+        "I think so.",
+        "Not so far.",
+        "And so on and so forth.",
+        "It rained, so we left.",
+        "I was tired so I left.",
+        "Ten minutes or so.",
+        "So incredibly hard.",
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), vec![], "{text}");
+    }
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // each case lists the word ranges it expects
+fn like_is_a_filler_where_it_is_a_habit() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for (text, want) in [
+        ("It was, like, huge.", vec![2..3]),
+        ("It took like five minutes.", vec![2..3]),
+        ("About like 20 people came.", vec![1..2]),
+        ("It was like a hundred.", vec![2..3]),
+        ("And she was like, no way.", vec![3..4]),
+        ("I'm like, no.", vec![1..2]),
+        ("He was like \"why\".", vec![2..3]),
+        ("It was like, like huge.", vec![2..3]),
+        ("Like, I don't know.", vec![0..1]),
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), want, "{text}");
+    }
+    assert_eq!(find_fillers(&said_with_pauses("it was | like | huge"), &defaults), vec![2..3]);
+}
+
+#[test]
+fn like_that_carries_meaning_is_not_a_filler() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for text in [
+        "I like it.",
+        "Would you like some?",
+        "They like to run.",
+        "It looks like rain.",
+        "I feel like a kid.",
+        "Just like that.",
+        "Something like that.",
+        "Like this.",
+        "It was like a dream.",
+        "It looks like 20 people.",
+        "I like 5 of them.",
+        "I'd like two.",
+        "He likes it, likely.",
+        "They look alike.",
+        "She liked it.",
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), vec![], "{text}");
+    }
+}
+
 #[test]
 fn a_sentence_start_left_by_removed_words_reads_with_a_capital() {
     let mut q = seq();
