@@ -22,6 +22,12 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("script.thumbnailForward", "Shift+Right", "Script"),
     ("edit.clear", "Backspace", "Script"),
     ("edit.clear", "Delete", "Script"),
+    // the selected transcript words moved a word (, and .: before and after) or a sentence (with
+    // Shift) at a time; no preset uses these keys on either platform
+    ("textPanel.moveBeforePrevWord", "Cmd+Alt+,", "Text"),
+    ("textPanel.moveAfterNextWord", "Cmd+Alt+.", "Text"),
+    ("textPanel.moveBeforePrevSentence", "Cmd+Alt+Shift+,", "Text"),
+    ("textPanel.moveAfterNextSentence", "Cmd+Alt+Shift+.", "Text"),
 ];
 
 /// Premiere Pro's default keyboard (macOS) mapped onto FilmCraft commands. FilmCraft Default takes

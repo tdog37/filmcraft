@@ -127,6 +127,10 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("textPanel.segmentEnd", "Navigate to End of Segment", [], None),
     uic!("textPanel.selectToSegmentStart", "Select to Segment Start", [], None),
     uic!("textPanel.selectToSegmentEnd", "Select to Segment End", [], None),
+    uic!("textPanel.moveBeforePrevWord", "Move Selected Words Before Previous Word", [], None),
+    uic!("textPanel.moveAfterNextWord", "Move Selected Words After Next Word", [], None),
+    uic!("textPanel.moveBeforePrevSentence", "Move Selected Words Before Previous Sentence", [], None),
+    uic!("textPanel.moveAfterNextSentence", "Move Selected Words After Next Sentence", [], None),
     uic!("textPanel.delete", "Delete", [], None),
     uic!("textPanel.rippleDelete", "Ripple Delete", [], None),
     uic!("textPanel.cut", "Cut Text", [], None),
@@ -521,6 +525,45 @@ fn text_panel_clipboard(app: &mut FilmcraftApp, op: &str) -> Result<Value, Strin
     r.map_err(|e| e.to_string())
 }
 
+/// The selected words and their footage moved before the previous word or sentence, or after the
+/// next one (`transcript.move`, one undo step, as the grip's drag does), and still selected where
+/// they are now, so the key moves them on. A sentence ends at a word ending in `.`, `?`, `!` or
+/// `…`; from inside a sentence the first step goes to its own start or end.
+fn move_selected_words(
+    app: &mut FilmcraftApp,
+    view: crate::panels::transcript_cache::View,
+    words: &[filmcraft_edit::transcript::SeqWord],
+    op: &str,
+) -> Result<Value, String> {
+    use filmcraft_edit::transcript::ends_sentence;
+    let n = words.len();
+    let Some((a, b)) = crate::panels::transcript::selection(app).map(|(a, b)| (a.min(b), a.max(b))).filter(|(_, b)| *b < n) else {
+        return Err(tl!("select text in the transcript").into());
+    };
+    if view != crate::panels::transcript_cache::View::Sequence {
+        return Err(tl!("a clip's own words are not moved; switch to the sequence transcript").into());
+    }
+    let starts = |k: usize| k == 0 || ends_sentence(&words[k - 1].text);
+    let at = match op {
+        "moveBeforePrevWord" => a.checked_sub(1),
+        "moveAfterNextWord" => (b + 2 <= n).then_some(b + 2),
+        "moveBeforePrevSentence" => (0..a).rev().find(|&k| starts(k)),
+        "moveAfterNextSentence" => (b + 1 < n).then(|| (b + 1..n).find(|&e| ends_sentence(&words[e].text)).map_or(n, |e| e + 1)),
+        _ => return Err(format!("unknown Text panel command `{op}`")),
+    };
+    let Some(at) = at else {
+        return Err(
+            if op.contains("Before") { tl!("the selected words are at the start already") } else { tl!("the selected words are at the end already") }.into()
+        );
+    };
+    let r = app.session.execute("transcript.move", json!({"from": a, "to": b, "at": at})).map_err(|e| e.to_string())?;
+    let k = b - a;
+    let (a, b) = if at > b { (at - k - 1, at - 1) } else { (at, at + k) };
+    app.ui.transcript_sel = Some((a, b));
+    app.ui.transcript.scroll_to = Some(a);
+    Ok(r)
+}
+
 /// `text_panel`, and for Cut and Copy of transcript words their text on the system clipboard too:
 /// the clips go on the app's clipboard for Paste in the transcript, the words for pasting anywhere
 /// else (a script, an email).
@@ -572,6 +615,9 @@ pub(crate) fn text_panel(app: &mut FilmcraftApp, op: &str) -> Result<Value, Stri
     };
     if words.is_empty() {
         return Err(if view == View::Sequence { tl!("the sequence has no transcript") } else { tl!("the clip has no transcript") }.into());
+    }
+    if op.starts_with("move") {
+        return move_selected_words(app, view, &words, op);
     }
     let n = words.len();
     let paras = filmcraft_edit::transcript::paragraphs(&words, filmcraft_time::Tick::from_seconds_f64(1.5));

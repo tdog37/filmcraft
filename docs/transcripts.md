@@ -19,6 +19,12 @@ with the mouse and keys) are the GUI's.
   audio tracks are read top first; a word is heard through the first enabled clip whose range
   covers the word's midpoint (duplicates of the same dialogue on lower tracks read once); disabled,
   reversed and frame-hold clips contribute nothing.
+- **Sentence starts read with a capital** in the sequence transcript: its first word, a word after
+  one ending in `.`, `?`, `!` or `…` (not an abbreviation such as "Mr."), a new speaker's first
+  word and a word after a paragraph break set by hand. Removing the start of a sentence leaves the
+  next word reading as one. Only a word with no capital in it changes ("iPhone" stays), and only
+  how the sequence reads: the clip's own words, the source transcript and a clip's own export keep
+  their text, and a correction that leaves such a word as shown does not write the capital in.
 - The **source transcript** is one clip's own words in media time (`item` on the commands below),
   whatever part of the clip the sequence uses.
 - **Paragraphs** are derived too: a new one starts where the speaker changes or after a gap of 1.5 s
@@ -63,7 +69,7 @@ with the mouse and keys) are the GUI's.
 | `transcript.renameSpeaker` | Rename a speaker by name (every transcript) or by index in one `item`. |
 | `transcript.splitParagraph` / `transcript.mergeParagraphs` | Start a paragraph at word `at` / join the paragraphs of words `from..=to`. |
 | `transcript.findPauses` / `transcript.findFillers` | List the pauses longer than `minSeconds` / the filler words, without changing anything. |
-| `transcript.removeFillers` | Remove filler words (`fillers`, default um/uh/erm/…; phrases such as "you know" allowed). `at: [word]` removes only those; `mode: "lift"` leaves the gap. |
+| `transcript.removeFillers` | Remove filler words (`fillers`, default um/uh/erm/…/"you know"/"so"/"like"; a phrase that reads as part of its sentence, such as "do you know what", is left out, and "so" and "like" are taken only as a habit: "So, I…", "it was, like, huge", "like five minutes", "she was like, no"; never "so that", "so good", "I think so", "I like", "looks like"). `at: [word]` removes only those; `mode: "lift"` leaves the gap. |
 | `transcript.removePauses` | Remove pauses longer than `minSeconds`, keeping `keepSeconds` of air on both sides. `after: [word]` removes only the pauses after those words; `mode: "lift"` leaves the gap. |
 | `transcript.removeMatches` | Remove every search result for `query` (`wholeWord`, `matchCase`). `at: [word]` removes only those; `mode: "lift"` leaves the gap. |
 | `transcript.exportFile` | Write the transcript to `path`: `format` `json` (the layout other editors' text panels read and write: segments with speaker and words, seconds; a paragraph joined across a speaker change goes out as one segment a speaker), `native` (FilmCraft's own, ticks), `txt` (timecodes, speaker, paragraph) or `csv` (speaker, start, end, text). `item` for one clip. |
@@ -104,7 +110,12 @@ with the mouse and keys) are the GUI's.
   a thin blue line marks the gap between words nearest the pointer (any gap is a cut point), and
   the list scrolls near its top and bottom edge. Drop to move the words and their footage there
   (`transcript.move`, one undo step); they stay selected. Dropped on or next to the words
-  themselves, nothing moves. Cut and Paste do the same from the keyboard.
+  themselves, nothing moves. Cut and Paste do the same from the keyboard, and so do the move keys:
+  Cmd+Alt+, and Cmd+Alt+. move the selected words before the previous word or after the next one,
+  Cmd+Alt+Shift+, and Cmd+Alt+Shift+. before the previous sentence or after the next one (from
+  inside a sentence, to its own start or end). Each press is one undo step and the words stay
+  selected, so the key moves them on (`textPanel.moveBeforePrevWord`, `…AfterNextWord`,
+  `…BeforePrevSentence`, `…AfterNextSentence`; FilmCraft Default only).
 - **Correcting**: double-click a word (or select words and press the pen, or right-click ▸ Correct
   text): its paragraph becomes a text field with those words selected, so typing replaces them.
   Enter applies, Shift+Enter is a new line, Escape leaves the text as it was.
@@ -120,8 +131,8 @@ with the mouse and keys) are the GUI's.
   and comment; click to go there; double-click or right-click to edit, right-click to delete.
   Right-click a word ▸ Add marker puts one there. They can be left out from the menu (Show ▸
   Markers).
-- **Sections**: a marker with a duration is a section of the text. Its words are tinted in the
-  marker's colour, its name (or "Section") is written where they begin, in a frame of that colour
+- **Sections**: a marker with a duration is a section of the text. Its words, and the spaces
+  between them on a line, are tinted in the marker's colour, so a section reads as one band; its name (or "Section") is written where they begin, in a frame of that colour
   with the marker's glyph, and a closing bracket follows its last word, so a section shows without
   its colour too. The tint is as strong as it can be while the words on it keep 4.5 to 1 contrast
   in every theme; on it every word is in the plain text colour (filler words keep their italics,

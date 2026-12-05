@@ -57,6 +57,16 @@ fn long_transcript_redraw_benchmark() {
     }
 }
 
+/// The first frame of a long transcript lays out the paragraphs in view and estimates the rest,
+/// instead of laying out every paragraph once to measure it.
+#[test]
+fn the_first_frame_of_a_long_transcript_lays_out_only_what_is_in_view() {
+    let mut d = long_talk(2_000, |i| format!("w{i}"));
+    d.frames(1);
+    let measured = d.harness.state().ui.transcript.measured_paragraphs();
+    assert!(measured > 0 && measured < 25, "{measured} of 50 paragraphs laid out in the first frame");
+}
+
 /// A long transcript lays out the paragraphs in view, not all of them, and the list still
 /// reaches any word: following the playhead, stepping through results, and scrolling back.
 #[test]
@@ -271,7 +281,7 @@ fn a_correction_is_dropped_when_its_words_change_under_it() {
     assert!(d.harness.state().ui.transcript.editing.is_none());
     d.ok("ui.key", json!({"key": "Enter"}));
     d.frames(3);
-    assert_eq!(sequence_text(&mut d), [("Host".to_string(), "there friend.".to_string()), ("Guest".to_string(), "Yeah really.".to_string())]);
+    assert_eq!(sequence_text(&mut d), [("Host".to_string(), "There friend.".to_string()), ("Guest".to_string(), "Yeah really.".to_string())]);
 
     // the transcript goes away altogether while a correction is open
     double_click(&mut d, "text.transcript.word.2");
@@ -333,7 +343,7 @@ fn transcript_paragraphs_split_and_join_from_the_toolbar() {
     let (mut d, _) = talk();
     d.click_settle("text.transcript.word.2", 3);
     d.click_settle("text.transcript.split", 3);
-    assert_eq!(sequence_text(&mut d).iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["Hello um", "there friend.", "Yes really."]);
+    assert_eq!(sequence_text(&mut d).iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["Hello um", "There friend.", "Yes really."]);
     // a drag over the words of two paragraphs selects them, and Join makes them one
     d.ok("ui.drag", json!({"from": {"id": "text.transcript.word.1"}, "to": {"id": "text.transcript.word.3"}}));
     d.frames(3);
@@ -477,7 +487,7 @@ fn delete_keys_act_on_the_selected_transcript_words() {
     d.click_settle("text.transcript.word.1", 3);
     d.ok("ui.menu.invoke", json!({"id": "edit.clear"}));
     d.frames(3);
-    assert_eq!(text(&mut d), ["Host: Hello", "Guest: really."]);
+    assert_eq!(text(&mut d), ["Host: Hello", "Guest: Really."]);
     assert_eq!(length(&mut d), shorter);
     d.click_settle("text.transcript.word.1", 3);
     d.ok("ui.menu.invoke", json!({"id": "edit.rippleDelete"}));
@@ -708,7 +718,7 @@ fn cut_words_are_pasted_after_a_word() {
     d.frames(3);
     d.click_settle("text.transcript.context.pasteAfter", 3);
     let text: Vec<String> = sequence_text(&mut d).into_iter().map(|p| format!("{}: {}", p.0, p.1)).collect();
-    assert_eq!(text, ["Host: um there friend.", "Guest: Yes really.", "Host: Hello"]);
+    assert_eq!(text, ["Host: Um there friend.", "Guest: Yes really.", "Host: Hello"]);
     assert_eq!(d.harness.state().session.active_sequence().unwrap().duration(), full, "nothing was lost");
 }
 
@@ -1247,4 +1257,65 @@ fn a_key_in_the_frame_another_project_opens_leaves_its_words_alone() {
     }
     let fresh = demo_session();
     assert_eq!(d.harness.state().session.active_sequence().unwrap(), fresh.active_sequence().unwrap(), "the words selected in the last project were deleted");
+}
+
+/// The selected words move with the keys too: a word (Cmd+Alt+, and Cmd+Alt+.) or a sentence (with
+/// Shift) at a time, each press one undo step, the words still selected where they went.
+#[test]
+fn selected_words_are_moved_with_the_keys() {
+    let (mut d, _) = talk();
+    let words = |d: &mut Driver| -> String {
+        let r = d.ok("engine.execute", json!({"command": "transcript.inspect", "params": {}}));
+        r["words"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap()).collect::<Vec<_>>().join(" ")
+    };
+    let full = d.harness.state().session.active_sequence().unwrap().duration();
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    d.click_settle("text.transcript.word.2", 3);
+    d.ok("ui.key", json!({"key": "Cmd+Alt+,"}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello there um friend. Yes really.");
+    assert_eq!(d.harness.state().ui.transcript_sel, Some((1, 1)));
+    d.ok("ui.key", json!({"key": "Cmd+Alt+."}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    // the second sentence before the first, and back
+    d.click_settle("text.transcript.word.4", 3);
+    d.ok("ui.key", json!({"key": "Shift+Right"}));
+    d.frames(3);
+    assert_eq!(d.harness.state().ui.transcript_sel, Some((4, 5)));
+    d.ok("ui.key", json!({"key": "Cmd+Alt+Shift+,"}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Yes really. Hello um there friend.");
+    assert_eq!(d.harness.state().ui.transcript_sel, Some((0, 1)));
+    assert_eq!(d.harness.state().session.active_sequence().unwrap().duration(), full, "nothing was lost");
+    d.ok("engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    d.ok("engine.execute", json!({"command": "edit.redo", "params": {}}));
+    d.frames(3);
+    d.ok("ui.key", json!({"key": "Cmd+Alt+Shift+."}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    // at the end already: refused, nothing moves
+    d.ok("ui.key", json!({"key": "Cmd+Alt+Shift+."}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    assert!(d.harness.state().ui.status.contains("end"), "{}", d.harness.state().ui.status);
+}
+
+/// A section reads as one band: its tint goes on across the spaces between its words on a line,
+/// and stops where the section does.
+#[test]
+fn a_sections_tint_runs_across_the_spaces_between_its_words() {
+    let (mut d, _) = talk();
+    d.ok("engine.execute", json!({"command": "transcript.markSection", "params": {"from": 0, "to": 2, "name": "Open"}}));
+    d.frames(3);
+    let rect = |d: &mut Driver, id: &str| d.find_element(id).map(|e| crate::support::rect_of(&e));
+    for i in [1, 2] {
+        let gap = rect(&mut d, &format!("text.transcript.sectionGap.{i}")).unwrap_or_else(|| panic!("no tint before word {i}"));
+        let (a, b) = (rect(&mut d, &format!("text.transcript.word.{}", i - 1)).unwrap(), rect(&mut d, &format!("text.transcript.word.{i}")).unwrap());
+        assert!((gap[0] - (a[0] + a[2])).abs() < 0.5 && (gap[0] + gap[2] - b[0]).abs() < 0.5, "the tint spans the space: {a:?} {gap:?} {b:?}");
+    }
+    for i in [0, 3, 4] {
+        assert!(rect(&mut d, &format!("text.transcript.sectionGap.{i}")).is_none(), "no tint before word {i}");
+    }
 }

@@ -99,7 +99,8 @@ fn a_cut_word_is_kept_by_its_midpoint_and_clamped() {
     // cut inside "show." (1.20–1.70, midpoint 1.45): the clip starts at media 1.4
     q.audio_tracks[0].items.push(clip(100, 0.0, 1.0, 1.4));
     let w = sequence_words(&q, &transcripts());
-    assert_eq!(texts(&w), ["show."]);
+    // the sequence's first word, so it reads with a capital
+    assert_eq!(texts(&w), ["Show."]);
     assert_eq!(w[0].start, Tick::ZERO);
     assert_eq!(w[0].end, s(0.3));
 }
@@ -137,7 +138,8 @@ fn two_clips_of_the_same_media_repeat_words_in_edit_order() {
     q.audio_tracks[0].items.push(clip(100, 0.0, 1.0, 5.2));
     q.audio_tracks[0].items.push(clip(101, 1.0, 1.0, 5.2));
     let w = sequence_words(&q, &transcripts());
-    assert_eq!(texts(&w), ["rivers.", "rivers."]);
+    // each starts a sentence here: the first word, and the one after "rivers."
+    assert_eq!(texts(&w), ["Rivers.", "Rivers."]);
     assert_eq!(w[1].start, s(1.1));
     assert_eq!(w[1].clip, ClipId(101));
 }
@@ -212,12 +214,14 @@ fn fillers_are_found_with_phrases_and_removed() {
     let mut q = whole();
     let w = sequence_words(&q, &transcripts());
     let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
-    let hits = find_fillers(&w, &defaults);
+    // "rivers, you know." ends the fixture: set off by its comma, it is a filler
+    assert_eq!(find_fillers(&w, &defaults), vec![4..5, 15..16, 18..20]);
+    let mut fewer: Vec<String> = defaults.iter().filter(|f| f.as_str() != "you know").cloned().collect();
+    let hits = find_fillers(&w, &fewer);
     assert_eq!(hits, vec![4..5, 15..16]);
-    let mut more = defaults.clone();
-    more.push("You know".into());
-    more.push("you".into());
-    assert_eq!(find_fillers(&w, &more), vec![4..5, 15..16, 18..20]);
+    fewer.push("You know".into());
+    fewer.push("you".into());
+    assert_eq!(find_fillers(&w, &fewer), vec![4..5, 15..16, 18..20]);
     let ranges = filler_ranges(&w, &hits, R);
     // "Um," 3.70–4.00 → nearest frames 3.68–4.00; "uh" 8.20–8.50 → 8.20–8.48
     assert_eq!(ranges.iter().map(|r| (r.start, r.end())).collect::<Vec<_>>(), vec![(s(3.68), s(4.00)), (s(8.20), s(8.48))]);
@@ -227,7 +231,7 @@ fn fillers_are_found_with_phrases_and_removed() {
     q.check().unwrap();
     let w2 = sequence_words(&q, &transcripts());
     assert_eq!(w2.len(), 18);
-    assert!(find_fillers(&w2, &defaults).is_empty());
+    assert_eq!(find_fillers(&w2, &defaults), vec![16..18]);
     assert_eq!(q.audio_tracks[0].items.len(), 3);
 }
 
@@ -447,4 +451,178 @@ fn a_long_repeated_prefix_does_not_make_search_quadratic() {
     let query = format!("{}b", "a ".repeat(5_000));
     // (a quadratic search would need ~10^8 comparisons here; the result is the check, not a clock)
     assert!(search(&words, &query).is_empty());
+}
+
+/// Words said one after another, a quarter of a second each.
+fn said(text: &str) -> Vec<SeqWord> {
+    text.split_whitespace()
+        .enumerate()
+        .map(|(i, w)| SeqWord {
+            text: w.into(),
+            start: s(i as f64 * 0.25),
+            end: s(i as f64 * 0.25 + 0.2),
+            clip: ClipId(1),
+            item: MEDIA,
+            index: i,
+            track: 0,
+            speaker: None,
+            confidence: 1.0,
+            para: None,
+        })
+        .collect()
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // each case lists the word ranges it expects
+fn you_know_is_a_filler_unless_it_is_part_of_the_sentence() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for (text, want) in [
+        ("It was, you know, hard.", vec![2..4]),
+        ("you know, I think so.", vec![0..2]),
+        ("Well you know, it works.", vec![1..3]),
+        ("It was hard, You know.", vec![3..5]),
+        ("Do you know what I mean?", vec![]),
+        ("As you know the plan changed.", vec![]),
+        ("You know the guy from the shop?", vec![]),
+        ("I don't know if you know how it is.", vec![]),
+        ("Um, do you know, uh, where it is?", vec![0..1, 4..5]),
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), want, "{text}");
+    }
+}
+
+/// `said`, with a pause of a second before each word marked `|`.
+fn said_with_pauses(text: &str) -> Vec<SeqWord> {
+    let mut t = 0.0;
+    let mut out = Vec::new();
+    for w in text.split_whitespace() {
+        if w == "|" {
+            t += 1.0;
+            continue;
+        }
+        let mut x = said(w).remove(0);
+        (x.start, x.end, x.index) = (s(t), s(t + 0.2), out.len());
+        out.push(x);
+        t += 0.25;
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // each case lists the word ranges it expects
+fn so_is_a_filler_where_it_is_a_habit() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for (text, want) in [
+        ("So, I grew up here.", vec![0..1]),
+        ("So I think it works.", vec![0..1]),
+        ("Yes. So we left early.", vec![1..2]),
+        ("It was, so, fine.", vec![2..3]),
+        ("We tried and so.", vec![3..4]),
+        ("So yeah.", vec![0..1]),
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), want, "{text}");
+    }
+    // on its own between pauses
+    assert_eq!(find_fillers(&said_with_pauses("we went | so | then it rained"), &defaults), vec![2..3]);
+}
+
+#[test]
+fn so_that_and_so_good_are_not_fillers() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for text in [
+        "I left so that she could rest.",
+        "It was so good.",
+        "So good to see you.",
+        "So much fun.",
+        "I think so.",
+        "Not so far.",
+        "And so on and so forth.",
+        "It rained, so we left.",
+        "I was tired so I left.",
+        "Ten minutes or so.",
+        "So incredibly hard.",
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), vec![], "{text}");
+    }
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // each case lists the word ranges it expects
+fn like_is_a_filler_where_it_is_a_habit() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for (text, want) in [
+        ("It was, like, huge.", vec![2..3]),
+        ("It took like five minutes.", vec![2..3]),
+        ("About like 20 people came.", vec![1..2]),
+        ("It was like a hundred.", vec![2..3]),
+        ("And she was like, no way.", vec![3..4]),
+        ("I'm like, no.", vec![1..2]),
+        ("He was like \"why\".", vec![2..3]),
+        ("It was like, like huge.", vec![2..3]),
+        ("Like, I don't know.", vec![0..1]),
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), want, "{text}");
+    }
+    assert_eq!(find_fillers(&said_with_pauses("it was | like | huge"), &defaults), vec![2..3]);
+}
+
+#[test]
+fn like_that_carries_meaning_is_not_a_filler() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for text in [
+        "I like it.",
+        "Would you like some?",
+        "They like to run.",
+        "It looks like rain.",
+        "I feel like a kid.",
+        "Just like that.",
+        "Something like that.",
+        "Like this.",
+        "It was like a dream.",
+        "It looks like 20 people.",
+        "I like 5 of them.",
+        "I'd like two.",
+        "He likes it, likely.",
+        "They look alike.",
+        "She liked it.",
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), vec![], "{text}");
+    }
+}
+
+#[test]
+fn a_sentence_start_left_by_removed_words_reads_with_a_capital() {
+    let mut q = seq();
+    // "…the show. Um, today we talk…": the clip skips "Um,"
+    let um = fixture().words[4].clone();
+    q.audio_tracks[0].items.push(clip(100, 0.0, um.start.0 as f64 / TICKS_PER_SECOND as f64, 0.0));
+    let rest = um.end.0 as f64 / TICKS_PER_SECOND as f64;
+    q.audio_tracks[0].items.push(clip(101, 5.0, 1.0, rest));
+    let w = sequence_words(&q, &transcripts());
+    assert_eq!(texts(&w)[3..5], ["show.", "Today"]);
+    // the clip's own words keep their text
+    assert_eq!(fixture().words[5].text, "today");
+}
+
+#[test]
+fn sentence_starts_read_with_a_capital_and_other_words_as_they_are() {
+    let mut w = said("well, i think so. and then mr. smith said yes! \"maybe\" iPhone e.g. this [filler] okay");
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(
+        texts(&w),
+        ["Well,", "i", "think", "so.", "And", "then", "mr.", "smith", "said", "yes!", "\"Maybe\"", "iPhone", "e.g.", "this", "[filler]", "okay"]
+    );
+    let mut w = said("one. [filler] two.");
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(texts(&w), ["One.", "[filler]", "Two."]);
+    let mut w = said("yes we did so");
+    for (k, name) in ["A", "A", "B", "B"].iter().enumerate() {
+        w[k].speaker = Some(name.to_string());
+    }
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(texts(&w), ["Yes", "we", "Did", "so"]);
+    let mut w = said("one two");
+    w[1].para = Some(true);
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(texts(&w), ["One", "Two"]);
 }

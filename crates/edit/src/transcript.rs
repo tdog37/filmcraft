@@ -100,7 +100,54 @@ pub fn sequence_words(seq: &Sequence, transcripts: &Transcripts) -> Vec<SeqWord>
         claimed.add(mine);
     }
     out.sort_by_key(|w| (w.start, w.track));
+    capitalise_sentence_starts(&mut out);
     out
+}
+
+/// Abbreviations whose full stop does not end a sentence (lower case, outer punctuation trimmed).
+const ABBREVIATIONS: &[&str] = &["mr", "mrs", "ms", "dr", "prof", "st", "sr", "jr", "vs", "e.g", "i.e", "cf", "approx"];
+
+/// Whether `text` ends a sentence: a full stop, question or exclamation mark or an ellipsis at its
+/// end (before any closing quote or bracket), unless it is an abbreviation such as "Mr.".
+pub fn ends_sentence(text: &str) -> bool {
+    let core = text.trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', ')', ']', '\u{bb}']);
+    core.ends_with(['.', '?', '!', '\u{2026}', '\u{3002}', '\u{ff1f}', '\u{ff01}'])
+        && !ABBREVIATIONS.contains(&filmcraft_project::transcript::normalize_word(core).as_str())
+}
+
+/// `text` with its first letter made a capital, when it starts with a lower-case letter (after
+/// any opening quote or bracket) and has no capital anywhere: a word with one ("I", a name,
+/// "iPhone") is left as it is, and so is one that starts with a digit.
+fn with_capital(text: &str) -> Option<String> {
+    if text.chars().any(char::is_uppercase) {
+        return None;
+    }
+    let (at, first) = text.char_indices().find(|(_, c)| c.is_alphanumeric())?;
+    first.is_lowercase().then(|| format!("{}{}{}", &text[..at], first.to_uppercase(), &text[at + first.len_utf8()..]))
+}
+
+/// Sentence starts in the sequence transcript read with a capital: the first word, a word after one
+/// that ends a sentence, a new speaker's first word and a word after a paragraph break set by
+/// hand. Removing words can leave a sentence starting with what was a word inside it, and a
+/// correction can leave one in lower case; the clip's own words are not changed (the same word
+/// may be heard mid-sentence through another clip, and the source view lists them as they are),
+/// only how the sequence reads. A filler mark passes the start on to the word after it.
+pub fn capitalise_sentence_starts(words: &mut [SeqWord]) {
+    let mut start = true;
+    for i in 0..words.len() {
+        if i > 0 {
+            let (before, w) = (&words[i - 1], &words[i]);
+            let speaker = w.speaker.is_some() && w.speaker != before.speaker;
+            start = start || ends_sentence(&before.text) || speaker || w.para == Some(true);
+        }
+        if words[i].text == filmcraft_project::transcript::FILLER_MARK {
+            continue;
+        }
+        if start && let Some(text) = with_capital(&words[i].text) {
+            words[i].text = text;
+        }
+        start = false;
+    }
 }
 
 /// A clip transcript as the Text panel's source view lists it: every word of the media item, in
@@ -339,11 +386,319 @@ pub fn pause_ranges(words: &[SeqWord], min: Tick, keep: Tick, rate: FrameRate) -
 }
 
 /// The default filler words and phrases (configurable in preferences and per command).
-pub const DEFAULT_FILLERS: &[&str] = &["um", "uh", "umm", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"];
+pub const DEFAULT_FILLERS: &[&str] = &["um", "uh", "umm", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm", "you know", "so", "like"];
+
+/// Words before a phrase that make it part of the sentence ("do you know", "as you know", "what I
+/// mean"), unless a comma or a full stop sets the phrase off from them.
+const PHRASE_IN_SENTENCE_AFTER: &[&str] = &[
+    "do", "does", "did", "dont", "doesnt", "didnt", "if", "as", "would", "wouldnt", "could", "couldnt", "will", "wont", "can", "cant", "should", "shouldnt",
+    "what", "how", "whether", "because", "that", "who", "whom", "when", "where", "why", "than",
+];
+
+/// Words after a phrase that make it part of the sentence ("you know the guy", "you know how it
+/// is", "I mean it"), unless a comma or a full stop sets the phrase off from them.
+const PHRASE_IN_SENTENCE_BEFORE: &[&str] = &[
+    "that",
+    "how",
+    "why",
+    "where",
+    "who",
+    "whom",
+    "when",
+    "whether",
+    "if",
+    "it",
+    "him",
+    "her",
+    "them",
+    "me",
+    "us",
+    "this",
+    "these",
+    "those",
+    "about",
+    "the",
+    "a",
+    "an",
+    "my",
+    "your",
+    "his",
+    "their",
+    "our",
+    "anything",
+    "something",
+    "nothing",
+    "everything",
+    "anyone",
+    "someone",
+    "everyone",
+];
+
+/// Whether `text` ends with punctuation that sets what follows apart: a comma, a full stop and
+/// the like, before any closing quote or bracket.
+fn sets_apart(text: &str) -> bool {
+    text.trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', ')', ']']).ends_with([',', '.', '?', '!', ';', ':', '\u{2026}', '\u{2014}', '-'])
+}
+
+/// Whether the filler phrase at `words[a..b]` (two words or more) reads as part of its sentence:
+/// a word from [`PHRASE_IN_SENTENCE_AFTER`] just before it, or one from
+/// [`PHRASE_IN_SENTENCE_BEFORE`] just after it, with no punctuation between.
+fn phrase_in_sentence(words: &[SeqWord], norm: &[String], a: usize, b: usize) -> bool {
+    let before = a > 0 && !sets_apart(&words[a - 1].text) && PHRASE_IN_SENTENCE_AFTER.contains(&norm[a - 1].replace(['\'', '\u{2019}'], "").as_str());
+    let after = b < words.len() && !sets_apart(&words[b - 1].text) && PHRASE_IN_SENTENCE_BEFORE.contains(&norm[b].as_str());
+    before || after
+}
+
+/// A silence around "so" or "like" at least this long sets it apart, as a comma does.
+const HABIT_PAUSE_SECONDS: f64 = 0.4;
+
+/// Words after "so" that make it part of the sentence: "so that", "so much", "so good".
+const SO_MEANS_BEFORE: &[&str] = &[
+    "that",
+    "much",
+    "many",
+    "far",
+    "long",
+    "few",
+    "little",
+    "often",
+    "well",
+    "on",
+    "forth",
+    "called",
+    "as",
+    "good",
+    "bad",
+    "great",
+    "big",
+    "small",
+    "hard",
+    "easy",
+    "happy",
+    "sad",
+    "glad",
+    "sorry",
+    "proud",
+    "tired",
+    "excited",
+    "cool",
+    "nice",
+    "funny",
+    "weird",
+    "important",
+    "close",
+    "fast",
+    "quick",
+    "slow",
+    "sure",
+    "true",
+    "cute",
+    "beautiful",
+    "amazing",
+    "crazy",
+    "scared",
+    "bored",
+    "busy",
+    "lucky",
+    "grateful",
+    "thankful",
+    "special",
+    "different",
+    "hot",
+    "cold",
+    "late",
+    "early",
+    "loud",
+    "quiet",
+    "high",
+    "low",
+    "young",
+    "old",
+    "bright",
+    "dark",
+    "fun",
+    "rare",
+    "real",
+    "strong",
+    "weak",
+    "simple",
+    "stupid",
+    "smart",
+    "sick",
+    "afraid",
+    "upset",
+    "angry",
+    "mad",
+    "kind",
+];
+
+/// Words before a trailing "so" that leave it as a filler ("…and so.").
+const SO_TRAILS_AFTER: &[&str] = &["and", "but"];
+
+/// Words before "like" that make it the verb or a comparison: "I like", "would you like", "looks
+/// like", "just like", "something like".
+const LIKE_MEANS_AFTER: &[&str] = &[
+    "i",
+    "you",
+    "we",
+    "they",
+    "he",
+    "she",
+    "who",
+    "people",
+    "would",
+    "wouldnt",
+    "do",
+    "dont",
+    "does",
+    "doesnt",
+    "did",
+    "didnt",
+    "to",
+    "really",
+    "also",
+    "might",
+    "may",
+    "will",
+    "wont",
+    "should",
+    "could",
+    "cant",
+    "can",
+    "look",
+    "looks",
+    "looked",
+    "looking",
+    "feel",
+    "feels",
+    "felt",
+    "feeling",
+    "seem",
+    "seems",
+    "seemed",
+    "sound",
+    "sounds",
+    "sounded",
+    "smell",
+    "smells",
+    "taste",
+    "tastes",
+    "act",
+    "acts",
+    "acted",
+    "just",
+    "something",
+    "anything",
+    "nothing",
+    "more",
+    "much",
+    "exactly",
+    "kind",
+    "sort",
+    "not",
+    "dislike",
+    "id",
+    "youd",
+    "wed",
+    "theyd",
+];
+
+/// "be" and "go" before "like" and a quote or a reaction: "she was like, no", "I'm like, …".
+const LIKE_QUOTES_AFTER: &[&str] = &["was", "is", "am", "are", "were", "be", "being", "been", "im", "youre", "hes", "shes", "theyre", "goes", "went", "go"];
+
+/// Words for a number or an amount after "like": "like five minutes", "like a hundred people".
+const AMOUNT_WORDS: &[&str] = &[
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+    "hundred",
+    "thousand",
+    "million",
+    "billion",
+    "half",
+    "dozen",
+    "couple",
+    "few",
+];
+
+/// Whether a normalised word is a number or an amount: digits ("20", "5pm", "1,000") or a number word.
+fn amount(norm: &str) -> bool {
+    norm.starts_with(|c: char| c.is_ascii_digit()) || AMOUNT_WORDS.contains(&norm)
+}
+
+/// A normalised word without its apostrophes ("I'm" → "im").
+fn bare(norm: &str) -> String {
+    norm.replace(['\'', '\u{2019}'], "")
+}
+
+/// Whether "so" or "like" at `i` is a verbal habit rather than a word of the sentence. Any other
+/// word: always (the filler list decides).
+///
+/// - "so": at the start of a sentence or an answer, unless a word such as "that", "much" or "good"
+///   follows it with no punctuation between; set apart on both sides (commas, pauses); or set
+///   apart after "and" or "but" at the end ("…and so.").
+/// - "like": set apart on both sides ("it was, like, huge"); before a number or an amount ("like
+///   five minutes"); after "was", "I'm" and the like and before a comma, a pause or a quote ("she
+///   was like, no"); or said twice ("like, like"). Never after a word that makes it the verb or a
+///   comparison ("I like", "would you like", "looks like", "just like", "something like").
+fn habit(words: &[SeqWord], norm: &[String], i: usize) -> bool {
+    let pause = Tick::from_seconds_f64(HABIT_PAUSE_SECONDS);
+    let new_speaker = |j: usize| words[j].speaker.is_some() && words[j].speaker != words[j - 1].speaker;
+    let starts = i == 0 || ends_sentence(&words[i - 1].text) || new_speaker(i) || words[i].para == Some(true) || words[i].start - words[i - 1].end >= pause;
+    let apart_before = starts || sets_apart(&words[i - 1].text);
+    let last = i + 1 == words.len();
+    let apart_after = last || sets_apart(&words[i].text) || new_speaker(i + 1) || words[i + 1].start - words[i].end >= pause;
+    let prev = if i > 0 { bare(&norm[i - 1]) } else { String::new() };
+    let next = if last { "" } else { norm[i + 1].as_str() };
+    match norm[i].as_str() {
+        "so" => {
+            (starts && (apart_after || !SO_MEANS_BEFORE.contains(&next) && !(next.len() > 4 && next.ends_with("ly"))))
+                || (apart_before && apart_after)
+                || (apart_after && SO_TRAILS_AFTER.contains(&prev.as_str()))
+        }
+        "like" => {
+            if !apart_before && LIKE_MEANS_AFTER.contains(&prev.as_str()) {
+                return false;
+            }
+            let quote = !last && words[i + 1].text.starts_with(['"', '\u{201c}']);
+            (apart_before && apart_after)
+                || (!apart_after && (amount(next) || matches!(next, "a" | "an") && norm.get(i + 2).is_some_and(|n| amount(n))))
+                || ((apart_after || quote) && LIKE_QUOTES_AFTER.contains(&prev.as_str()))
+                || next == "like"
+        }
+        _ => true,
+    }
+}
 
 /// Filler words: word index ranges matching one of `fillers` (each a word or a phrase such as
 /// "you know"; case and punctuation ignored), and every filler mark
-/// ([`filmcraft_project::transcript::FILLER_MARK`]).
+/// ([`filmcraft_project::transcript::FILLER_MARK`]). A phrase that reads as part of its sentence
+/// ("do you know what…", "you know the guy") is left out, and so is "so" or "like" where it is a
+/// word of the sentence (see `habit`).
 pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Range<usize>> {
     let norm: Vec<String> = words.iter().map(SeqWord::normalized).collect();
     let mut phrases: Vec<Vec<String>> = fillers
@@ -362,8 +717,11 @@ pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Rang
             continue;
         }
         // a phrase does not run into a filler mark: the mark is a filler of its own
+        // a phrase that is part of its sentence ("do you know what") is not a filler there
         let hit = phrases.iter().find(|p| {
-            i + p.len() <= norm.len() && p.iter().enumerate().all(|(k, w)| norm[i + k] == *w && words[i + k].text != filmcraft_project::transcript::FILLER_MARK)
+            i + p.len() <= norm.len()
+                && p.iter().enumerate().all(|(k, w)| norm[i + k] == *w && words[i + k].text != filmcraft_project::transcript::FILLER_MARK)
+                && if p.len() < 2 { habit(words, &norm, i) } else { !phrase_in_sentence(words, &norm, i, i + p.len()) }
         });
         match hit {
             Some(p) => {
