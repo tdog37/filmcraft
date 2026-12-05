@@ -100,7 +100,54 @@ pub fn sequence_words(seq: &Sequence, transcripts: &Transcripts) -> Vec<SeqWord>
         claimed.add(mine);
     }
     out.sort_by_key(|w| (w.start, w.track));
+    capitalise_sentence_starts(&mut out);
     out
+}
+
+/// Abbreviations whose full stop does not end a sentence (lower case, outer punctuation trimmed).
+const ABBREVIATIONS: &[&str] = &["mr", "mrs", "ms", "dr", "prof", "st", "sr", "jr", "vs", "e.g", "i.e", "cf", "approx"];
+
+/// Whether `text` ends a sentence: a full stop, question or exclamation mark or an ellipsis at its
+/// end (before any closing quote or bracket), unless it is an abbreviation such as "Mr.".
+pub fn ends_sentence(text: &str) -> bool {
+    let core = text.trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', ')', ']', '\u{bb}']);
+    core.ends_with(['.', '?', '!', '\u{2026}', '\u{3002}', '\u{ff1f}', '\u{ff01}'])
+        && !ABBREVIATIONS.contains(&filmcraft_project::transcript::normalize_word(core).as_str())
+}
+
+/// `text` with its first letter made a capital, when it starts with a lower-case letter (after
+/// any opening quote or bracket) and has no capital anywhere: a word with one ("I", a name,
+/// "iPhone") is left as it is, and so is one that starts with a digit.
+fn with_capital(text: &str) -> Option<String> {
+    if text.chars().any(char::is_uppercase) {
+        return None;
+    }
+    let (at, first) = text.char_indices().find(|(_, c)| c.is_alphanumeric())?;
+    first.is_lowercase().then(|| format!("{}{}{}", &text[..at], first.to_uppercase(), &text[at + first.len_utf8()..]))
+}
+
+/// Sentence starts in the sequence transcript read with a capital: the first word, a word after one
+/// that ends a sentence, a new speaker's first word and a word after a paragraph break set by
+/// hand. Removing words can leave a sentence starting with what was a word inside it, and a
+/// correction can leave one in lower case; the clip's own words are not changed (the same word
+/// may be heard mid-sentence through another clip, and the source view lists them as they are),
+/// only how the sequence reads. A filler mark passes the start on to the word after it.
+pub fn capitalise_sentence_starts(words: &mut [SeqWord]) {
+    let mut start = true;
+    for i in 0..words.len() {
+        if i > 0 {
+            let (before, w) = (&words[i - 1], &words[i]);
+            let speaker = w.speaker.is_some() && w.speaker != before.speaker;
+            start = start || ends_sentence(&before.text) || speaker || w.para == Some(true);
+        }
+        if words[i].text == filmcraft_project::transcript::FILLER_MARK {
+            continue;
+        }
+        if start && let Some(text) = with_capital(&words[i].text) {
+            words[i].text = text;
+        }
+        start = false;
+    }
 }
 
 /// A clip transcript as the Text panel's source view lists it: every word of the media item, in

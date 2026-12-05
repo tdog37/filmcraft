@@ -99,7 +99,8 @@ fn a_cut_word_is_kept_by_its_midpoint_and_clamped() {
     // cut inside "show." (1.20–1.70, midpoint 1.45): the clip starts at media 1.4
     q.audio_tracks[0].items.push(clip(100, 0.0, 1.0, 1.4));
     let w = sequence_words(&q, &transcripts());
-    assert_eq!(texts(&w), ["show."]);
+    // the sequence's first word, so it reads with a capital
+    assert_eq!(texts(&w), ["Show."]);
     assert_eq!(w[0].start, Tick::ZERO);
     assert_eq!(w[0].end, s(0.3));
 }
@@ -137,7 +138,8 @@ fn two_clips_of_the_same_media_repeat_words_in_edit_order() {
     q.audio_tracks[0].items.push(clip(100, 0.0, 1.0, 5.2));
     q.audio_tracks[0].items.push(clip(101, 1.0, 1.0, 5.2));
     let w = sequence_words(&q, &transcripts());
-    assert_eq!(texts(&w), ["rivers.", "rivers."]);
+    // each starts a sentence here: the first word, and the one after "rivers."
+    assert_eq!(texts(&w), ["Rivers.", "Rivers."]);
     assert_eq!(w[1].start, s(1.1));
     assert_eq!(w[1].clip, ClipId(101));
 }
@@ -487,4 +489,41 @@ fn you_know_is_a_filler_unless_it_is_part_of_the_sentence() {
     ] {
         assert_eq!(find_fillers(&said(text), &defaults), want, "{text}");
     }
+}
+
+#[test]
+fn a_sentence_start_left_by_removed_words_reads_with_a_capital() {
+    let mut q = seq();
+    // "…the show. Um, today we talk…": the clip skips "Um,"
+    let um = fixture().words[4].clone();
+    q.audio_tracks[0].items.push(clip(100, 0.0, um.start.0 as f64 / TICKS_PER_SECOND as f64, 0.0));
+    let rest = um.end.0 as f64 / TICKS_PER_SECOND as f64;
+    q.audio_tracks[0].items.push(clip(101, 5.0, 1.0, rest));
+    let w = sequence_words(&q, &transcripts());
+    assert_eq!(texts(&w)[3..5], ["show.", "Today"]);
+    // the clip's own words keep their text
+    assert_eq!(fixture().words[5].text, "today");
+}
+
+#[test]
+fn sentence_starts_read_with_a_capital_and_other_words_as_they_are() {
+    let mut w = said("well, i think so. and then mr. smith said yes! \"maybe\" iPhone e.g. this [filler] okay");
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(
+        texts(&w),
+        ["Well,", "i", "think", "so.", "And", "then", "mr.", "smith", "said", "yes!", "\"Maybe\"", "iPhone", "e.g.", "this", "[filler]", "okay"]
+    );
+    let mut w = said("one. [filler] two.");
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(texts(&w), ["One.", "[filler]", "Two."]);
+    let mut w = said("yes we did so");
+    for (k, name) in ["A", "A", "B", "B"].iter().enumerate() {
+        w[k].speaker = Some(name.to_string());
+    }
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(texts(&w), ["Yes", "we", "Did", "so"]);
+    let mut w = said("one two");
+    w[1].para = Some(true);
+    capitalise_sentence_starts(&mut w);
+    assert_eq!(texts(&w), ["One", "Two"]);
 }

@@ -19,6 +19,12 @@ with the mouse and keys) are the GUI's.
   audio tracks are read top first; a word is heard through the first enabled clip whose range
   covers the word's midpoint (duplicates of the same dialogue on lower tracks read once); disabled,
   reversed and frame-hold clips contribute nothing.
+- **Sentence starts read with a capital** in the sequence transcript: its first word, a word after
+  one ending in `.`, `?`, `!` or `…` (not an abbreviation such as "Mr."), a new speaker's first
+  word and a word after a paragraph break set by hand. Removing the start of a sentence leaves the
+  next word reading as one. Only a word with no capital in it changes ("iPhone" stays), and only
+  how the sequence reads: the clip's own words, the source transcript and a clip's own export keep
+  their text, and a correction that leaves such a word as shown does not write the capital in.
 - The **source transcript** is one clip's own words in media time (`item` on the commands below),
   whatever part of the clip the sequence uses.
 - **Paragraphs** are derived too: a new one starts where the speaker changes or after a gap of 1.5 s

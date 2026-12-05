@@ -166,7 +166,8 @@ fn remove_search_results_by_extract_and_lift() {
     s.execute("edit.undo", json!({})).unwrap();
     let r = s.execute("transcript.removeMatches", json!({"query": "s"})).unwrap();
     assert_eq!(r["removed"], 2, "Second and speaker: {r}");
-    assert_eq!(words(&mut s), ["Hello", "um", "world.", "here."]);
+    // "here." now follows "world.": it reads as the sentence start it is
+    assert_eq!(words(&mut s), ["Hello", "um", "world.", "Here."]);
     assert!(s.active_sequence().unwrap().duration() < before - Tick::from_seconds_f64(0.8));
     s.active_sequence().unwrap().check().unwrap();
     s.execute("edit.undo", json!({})).unwrap();
@@ -183,7 +184,7 @@ fn remove_search_results_by_extract_and_lift() {
     let r = s.execute("transcript.removeMatches", json!({"query": "hello um", "mode": "lift"})).unwrap();
     assert_eq!(r["removed"], 1, "{r}");
     assert_eq!(s.active_sequence().unwrap().duration(), now);
-    assert_eq!(words(&mut s), ["world.", "Second", "here."]);
+    assert_eq!(words(&mut s), ["World.", "Second", "here."]);
     assert!(s.execute("transcript.removeMatches", json!({"query": "here", "mode": "sideways"})).is_err());
 }
 

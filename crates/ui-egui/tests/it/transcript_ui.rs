@@ -271,7 +271,7 @@ fn a_correction_is_dropped_when_its_words_change_under_it() {
     assert!(d.harness.state().ui.transcript.editing.is_none());
     d.ok("ui.key", json!({"key": "Enter"}));
     d.frames(3);
-    assert_eq!(sequence_text(&mut d), [("Host".to_string(), "there friend.".to_string()), ("Guest".to_string(), "Yeah really.".to_string())]);
+    assert_eq!(sequence_text(&mut d), [("Host".to_string(), "There friend.".to_string()), ("Guest".to_string(), "Yeah really.".to_string())]);
 
     // the transcript goes away altogether while a correction is open
     double_click(&mut d, "text.transcript.word.2");
@@ -333,7 +333,7 @@ fn transcript_paragraphs_split_and_join_from_the_toolbar() {
     let (mut d, _) = talk();
     d.click_settle("text.transcript.word.2", 3);
     d.click_settle("text.transcript.split", 3);
-    assert_eq!(sequence_text(&mut d).iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["Hello um", "there friend.", "Yes really."]);
+    assert_eq!(sequence_text(&mut d).iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["Hello um", "There friend.", "Yes really."]);
     // a drag over the words of two paragraphs selects them, and Join makes them one
     d.ok("ui.drag", json!({"from": {"id": "text.transcript.word.1"}, "to": {"id": "text.transcript.word.3"}}));
     d.frames(3);
@@ -477,7 +477,7 @@ fn delete_keys_act_on_the_selected_transcript_words() {
     d.click_settle("text.transcript.word.1", 3);
     d.ok("ui.menu.invoke", json!({"id": "edit.clear"}));
     d.frames(3);
-    assert_eq!(text(&mut d), ["Host: Hello", "Guest: really."]);
+    assert_eq!(text(&mut d), ["Host: Hello", "Guest: Really."]);
     assert_eq!(length(&mut d), shorter);
     d.click_settle("text.transcript.word.1", 3);
     d.ok("ui.menu.invoke", json!({"id": "edit.rippleDelete"}));
@@ -708,7 +708,7 @@ fn cut_words_are_pasted_after_a_word() {
     d.frames(3);
     d.click_settle("text.transcript.context.pasteAfter", 3);
     let text: Vec<String> = sequence_text(&mut d).into_iter().map(|p| format!("{}: {}", p.0, p.1)).collect();
-    assert_eq!(text, ["Host: um there friend.", "Guest: Yes really.", "Host: Hello"]);
+    assert_eq!(text, ["Host: Um there friend.", "Guest: Yes really.", "Host: Hello"]);
     assert_eq!(d.harness.state().session.active_sequence().unwrap().duration(), full, "nothing was lost");
 }
 
