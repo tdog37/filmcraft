@@ -110,7 +110,12 @@ with the mouse and keys) are the GUI's.
   a thin blue line marks the gap between words nearest the pointer (any gap is a cut point), and
   the list scrolls near its top and bottom edge. Drop to move the words and their footage there
   (`transcript.move`, one undo step); they stay selected. Dropped on or next to the words
-  themselves, nothing moves. Cut and Paste do the same from the keyboard.
+  themselves, nothing moves. Cut and Paste do the same from the keyboard, and so do the move keys:
+  Cmd+Alt+, and Cmd+Alt+. move the selected words before the previous word or after the next one,
+  Cmd+Alt+Shift+, and Cmd+Alt+Shift+. before the previous sentence or after the next one (from
+  inside a sentence, to its own start or end). Each press is one undo step and the words stay
+  selected, so the key moves them on (`textPanel.moveBeforePrevWord`, `…AfterNextWord`,
+  `…BeforePrevSentence`, `…AfterNextSentence`; FilmCraft Default only).
 - **Correcting**: double-click a word (or select words and press the pen, or right-click ▸ Correct
   text): its paragraph becomes a text field with those words selected, so typing replaces them.
   Enter applies, Shift+Enter is a new line, Escape leaves the text as it was.

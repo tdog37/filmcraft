@@ -1248,3 +1248,46 @@ fn a_key_in_the_frame_another_project_opens_leaves_its_words_alone() {
     let fresh = demo_session();
     assert_eq!(d.harness.state().session.active_sequence().unwrap(), fresh.active_sequence().unwrap(), "the words selected in the last project were deleted");
 }
+
+/// The selected words move with the keys too: a word (Cmd+Alt+, and Cmd+Alt+.) or a sentence (with
+/// Shift) at a time, each press one undo step, the words still selected where they went.
+#[test]
+fn selected_words_are_moved_with_the_keys() {
+    let (mut d, _) = talk();
+    let words = |d: &mut Driver| -> String {
+        let r = d.ok("engine.execute", json!({"command": "transcript.inspect", "params": {}}));
+        r["words"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap()).collect::<Vec<_>>().join(" ")
+    };
+    let full = d.harness.state().session.active_sequence().unwrap().duration();
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    d.click_settle("text.transcript.word.2", 3);
+    d.ok("ui.key", json!({"key": "Cmd+Alt+,"}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello there um friend. Yes really.");
+    assert_eq!(d.harness.state().ui.transcript_sel, Some((1, 1)));
+    d.ok("ui.key", json!({"key": "Cmd+Alt+."}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    // the second sentence before the first, and back
+    d.click_settle("text.transcript.word.4", 3);
+    d.ok("ui.key", json!({"key": "Shift+Right"}));
+    d.frames(3);
+    assert_eq!(d.harness.state().ui.transcript_sel, Some((4, 5)));
+    d.ok("ui.key", json!({"key": "Cmd+Alt+Shift+,"}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Yes really. Hello um there friend.");
+    assert_eq!(d.harness.state().ui.transcript_sel, Some((0, 1)));
+    assert_eq!(d.harness.state().session.active_sequence().unwrap().duration(), full, "nothing was lost");
+    d.ok("engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    d.ok("engine.execute", json!({"command": "edit.redo", "params": {}}));
+    d.frames(3);
+    d.ok("ui.key", json!({"key": "Cmd+Alt+Shift+."}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    // at the end already: refused, nothing moves
+    d.ok("ui.key", json!({"key": "Cmd+Alt+Shift+."}));
+    d.frames(3);
+    assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
+    assert!(d.harness.state().ui.status.contains("end"), "{}", d.harness.state().ui.status);
+}
