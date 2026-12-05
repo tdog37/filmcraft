@@ -699,8 +699,12 @@ fn habit(words: &[SeqWord], norm: &[String], i: usize) -> bool {
 /// ([`filmcraft_project::transcript::FILLER_MARK`]). A phrase that reads as part of its sentence
 /// ("do you know what…", "you know the guy") is left out, and so is "so" or "like" where it is a
 /// word of the sentence (see `habit`).
+///
+/// Each filler is judged as if the fillers around it were already cut, so cutting every one
+/// leaves none to list: "Yeah. um Like, …" lists "Like," with "um", and "you um know" is one
+/// filler. The list is found again with the words found so far taken out (later words moved up
+/// by the time cut, as a ripple delete does) until it finds no more.
 pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Range<usize>> {
-    let norm: Vec<String> = words.iter().map(SeqWord::normalized).collect();
     let mut phrases: Vec<Vec<String>> = fillers
         .iter()
         .map(|f| f.split_whitespace().map(filmcraft_project::transcript::normalize_word).filter(|s| !s.is_empty()).collect::<Vec<_>>())
@@ -708,6 +712,42 @@ pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Rang
         .collect();
     // longest phrases first, so "you know" wins over a lone "you"
     phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut gone = vec![false; words.len()];
+    // each round only adds words, and a few rounds settle any real transcript
+    for _ in 0..8 {
+        let mut kept = Vec::new();
+        let mut view = Vec::new();
+        let mut cut = 0;
+        for (i, w) in words.iter().enumerate() {
+            if gone[i] {
+                cut += w.end.0 - w.start.0;
+                continue;
+            }
+            let mut w = w.clone();
+            (w.start, w.end) = (Tick(w.start.0 - cut), Tick(w.end.0 - cut));
+            kept.push(i);
+            view.push(w);
+        }
+        let found = fillers_once(&view, &phrases);
+        if found.is_empty() {
+            break;
+        }
+        for h in found {
+            // back to the words as they are: a filler found across cut words takes them in
+            let r = kept[h.start]..kept[h.end - 1] + 1;
+            out.retain(|o| !(r.start <= o.start && o.end <= r.end));
+            gone[r.clone()].fill(true);
+            out.push(r);
+        }
+    }
+    out.sort_by_key(|r| r.start);
+    out
+}
+
+/// One pass of [`find_fillers`] over `words` as they are.
+fn fillers_once(words: &[SeqWord], phrases: &[Vec<String>]) -> Vec<std::ops::Range<usize>> {
+    let norm: Vec<String> = words.iter().map(SeqWord::normalized).collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < norm.len() {

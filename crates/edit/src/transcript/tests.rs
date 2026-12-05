@@ -590,6 +590,42 @@ fn like_that_carries_meaning_is_not_a_filler() {
     }
 }
 
+/// The words as they are once `hits` are cut with a ripple: later words move up by the time cut.
+fn after_cut(words: &[SeqWord], hits: &[std::ops::Range<usize>]) -> Vec<SeqWord> {
+    let mut cut = 0;
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if hits.iter().any(|h| h.contains(&i)) {
+            cut += w.end.0 - w.start.0;
+            continue;
+        }
+        let mut w = w.clone();
+        (w.start, w.end) = (Tick(w.start.0 - cut), Tick(w.end.0 - cut));
+        out.push(w);
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // each case lists the word ranges it expects
+fn every_filler_is_listed_at_once_so_deleting_all_leaves_none() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for (text, want) in [
+        // "Like," is set apart once "um" is gone
+        ("We build things. Yeah. um Like, Ethan, you like, kind of.", vec![4..5, 5..6]),
+        ("Yeah. [filler] Like, Ethan.", vec![1..2, 2..3]),
+        // "you know" once "um" is gone: one filler, the "um" inside it
+        ("It works, you um know, every time.", vec![2..5]),
+        // a start passes through a filler
+        ("Right. uh So we left.", vec![1..2, 2..3]),
+    ] {
+        let words = said(text);
+        let hits = find_fillers(&words, &defaults);
+        assert_eq!(hits, want, "{text}");
+        assert_eq!(find_fillers(&after_cut(&words, &hits), &defaults), vec![], "{text}: nothing is left to list after Delete all");
+    }
+}
+
 #[test]
 fn a_sentence_start_left_by_removed_words_reads_with_a_capital() {
     let mut q = seq();

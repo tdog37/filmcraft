@@ -232,6 +232,46 @@ fn pauses_and_fillers_are_listed_and_removed_one_at_a_time() {
     s.active_sequence().unwrap().check().unwrap();
 }
 
+/// The demo project's first A1 clip saying `words` (text, start and end in seconds, one speaker).
+fn session_saying(words: &[(&str, f64, f64)]) -> Session {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    let a = &s.active_sequence().unwrap().audio_tracks[0].items[0];
+    let (item, sin) = (a.item, a.source_in);
+    let mut t = Transcript { language: "en".into(), ..Default::default() };
+    for &(text, a, b) in words {
+        let mut w = Word::new(text, sin + Tick::from_seconds_f64(a), sin + Tick::from_seconds_f64(b));
+        w.speaker = Some(0);
+        t.words.push(w);
+    }
+    t.normalize();
+    s.transcriber = Some(Arc::new(FixedTranscriber { transcript: t, id: "fixed".into() }));
+    s.execute("transcript.generate", json!({"items": [item.0]})).unwrap();
+    s
+}
+
+fn filler_words(s: &mut Session) -> Vec<String> {
+    let r = s.execute("transcript.findFillers", json!({})).unwrap();
+    r["fillers"].as_array().unwrap().iter().map(|f| f["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn deleting_every_filler_leaves_none_listed() {
+    let said = ["We", "build", "things.", "Yeah.", "um", "Like,", "Ethan,", "you're", "kind", "of", "great."];
+    let words: Vec<(&str, f64, f64)> = said.iter().enumerate().map(|(i, w)| (*w, 0.2 + i as f64 * 0.3, 0.45 + i as f64 * 0.3)).collect();
+    let mut s = session_saying(&words);
+    assert_eq!(filler_words(&mut s), ["Um", "Like,"], "a filler next to a filler is listed with it");
+    // Delete all: one undo step, and nothing left to list
+    let r = s.execute("transcript.removeFillers", json!({})).unwrap();
+    assert_eq!(r["removed"], 2, "{r}");
+    assert_eq!(filler_words(&mut s), Vec::<String>::new());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(filler_words(&mut s), ["Um", "Like,"]);
+    // deleting one: the next is still listed when the list is found again
+    assert_eq!(s.execute("transcript.removeFillers", json!({"at": [4]})).unwrap()["removed"], 1);
+    assert_eq!(filler_words(&mut s), ["Like,"]);
+}
+
 #[test]
 fn a_transcript_goes_out_and_comes_back_in() {
     let (mut s, item) = session();
