@@ -57,6 +57,16 @@ fn long_transcript_redraw_benchmark() {
     }
 }
 
+/// The first frame of a long transcript lays out the paragraphs in view and estimates the rest,
+/// instead of laying out every paragraph once to measure it.
+#[test]
+fn the_first_frame_of_a_long_transcript_lays_out_only_what_is_in_view() {
+    let mut d = long_talk(2_000, |i| format!("w{i}"));
+    d.frames(1);
+    let measured = d.harness.state().ui.transcript.measured_paragraphs();
+    assert!(measured > 0 && measured < 25, "{measured} of 50 paragraphs laid out in the first frame");
+}
+
 /// A long transcript lays out the paragraphs in view, not all of them, and the list still
 /// reaches any word: following the playhead, stepping through results, and scrolling back.
 #[test]

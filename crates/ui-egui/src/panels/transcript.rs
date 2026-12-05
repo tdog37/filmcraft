@@ -184,6 +184,15 @@ struct Sizes {
 }
 
 impl Sizes {
+    /// An estimate of a paragraph's height from its word count, for one not measured yet: the
+    /// measured paragraphs' height per word, at least a heading and a line of text.
+    fn per_word(&self, paragraphs: &[std::ops::Range<usize>], text_size: f32) -> impl Fn(usize) -> f32 + use<> {
+        let (h, n) = self.drawn.iter().zip(paragraphs).filter_map(|(s, p)| s.map(|s| (s.y, p.len()))).fold((0.0, 0), |(h, n), (y, k)| (h + y, n + k));
+        let each = if n > 0 { h / n as f32 } else { text_size * 0.25 };
+        let least = 18.0 + text_size * 1.4;
+        move |words| (each * words as f32).max(least)
+    }
+
     /// Forget the sizes when they were measured for another transcript or layout.
     fn keep_for(&mut self, of: SizesFor) {
         if !self.of.same(&of) || self.drawn.len() != of.content.paragraphs.len() {
@@ -238,6 +247,13 @@ impl Default for TranscriptUi {
             shown: None,
             sizes: Sizes::default(),
         }
+    }
+}
+
+impl TranscriptUi {
+    /// How many of the shown transcript's paragraphs have been laid out and measured.
+    pub fn measured_paragraphs(&self) -> usize {
+        self.sizes.drawn.iter().filter(|s| s.is_some()).count()
     }
 }
 
@@ -1304,6 +1320,7 @@ fn paragraphs(app: &mut FilmcraftApp, ui: &mut egui::Ui, list: Rect, st: &mut Tr
         .show(&mut child, |ui| {
             ui.set_width(lay.full);
             let view = ui.clip_rect().expand(DRAW_MARGIN);
+            let per_word = st.sizes.per_word(&cx.content.paragraphs, lay.size);
             for (pi, pr) in cx.content.paragraphs.iter().enumerate() {
                 if st.filter == Filter::Speakers && cx.content.words[pr.start].speaker != st.speaker {
                     continue;
@@ -1316,6 +1333,12 @@ fn paragraphs(app: &mut FilmcraftApp, ui: &mut egui::Ui, list: Rect, st: &mut Tr
                 match st.sizes.drawn[pi].filter(|size| !wanted && (top + size.y < view.min.y || top > view.max.y)) {
                     Some(size) => {
                         ui.allocate_space(size);
+                    }
+                    // not measured yet and below the view: take an estimate of its height, so
+                    // the first frame lays out what is in view and not every paragraph (those
+                    // before a word the list scrolls to are measured, so the scroll lands true)
+                    None if !wanted && top > view.max.y && target.is_none_or(|i| i < pr.start) => {
+                        ui.allocate_space(vec2(lay.full, per_word(pr.len())));
                     }
                     None => {
                         let size = paragraph(app, ui, st, cx, &lay, out, pi);
