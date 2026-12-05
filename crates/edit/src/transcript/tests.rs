@@ -212,12 +212,14 @@ fn fillers_are_found_with_phrases_and_removed() {
     let mut q = whole();
     let w = sequence_words(&q, &transcripts());
     let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
-    let hits = find_fillers(&w, &defaults);
+    // "rivers, you know." ends the fixture: set off by its comma, it is a filler
+    assert_eq!(find_fillers(&w, &defaults), vec![4..5, 15..16, 18..20]);
+    let mut fewer: Vec<String> = defaults.iter().filter(|f| f.as_str() != "you know").cloned().collect();
+    let hits = find_fillers(&w, &fewer);
     assert_eq!(hits, vec![4..5, 15..16]);
-    let mut more = defaults.clone();
-    more.push("You know".into());
-    more.push("you".into());
-    assert_eq!(find_fillers(&w, &more), vec![4..5, 15..16, 18..20]);
+    fewer.push("You know".into());
+    fewer.push("you".into());
+    assert_eq!(find_fillers(&w, &fewer), vec![4..5, 15..16, 18..20]);
     let ranges = filler_ranges(&w, &hits, R);
     // "Um," 3.70–4.00 → nearest frames 3.68–4.00; "uh" 8.20–8.50 → 8.20–8.48
     assert_eq!(ranges.iter().map(|r| (r.start, r.end())).collect::<Vec<_>>(), vec![(s(3.68), s(4.00)), (s(8.20), s(8.48))]);
@@ -227,7 +229,7 @@ fn fillers_are_found_with_phrases_and_removed() {
     q.check().unwrap();
     let w2 = sequence_words(&q, &transcripts());
     assert_eq!(w2.len(), 18);
-    assert!(find_fillers(&w2, &defaults).is_empty());
+    assert_eq!(find_fillers(&w2, &defaults), vec![16..18]);
     assert_eq!(q.audio_tracks[0].items.len(), 3);
 }
 
@@ -447,4 +449,42 @@ fn a_long_repeated_prefix_does_not_make_search_quadratic() {
     let query = format!("{}b", "a ".repeat(5_000));
     // (a quadratic search would need ~10^8 comparisons here; the result is the check, not a clock)
     assert!(search(&words, &query).is_empty());
+}
+
+/// Words said one after another, a quarter of a second each.
+fn said(text: &str) -> Vec<SeqWord> {
+    text.split_whitespace()
+        .enumerate()
+        .map(|(i, w)| SeqWord {
+            text: w.into(),
+            start: s(i as f64 * 0.25),
+            end: s(i as f64 * 0.25 + 0.2),
+            clip: ClipId(1),
+            item: MEDIA,
+            index: i,
+            track: 0,
+            speaker: None,
+            confidence: 1.0,
+            para: None,
+        })
+        .collect()
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // each case lists the word ranges it expects
+fn you_know_is_a_filler_unless_it_is_part_of_the_sentence() {
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    for (text, want) in [
+        ("It was, you know, hard.", vec![2..4]),
+        ("you know, I think so.", vec![0..2]),
+        ("Well you know, it works.", vec![1..3]),
+        ("It was hard, You know.", vec![3..5]),
+        ("Do you know what I mean?", vec![]),
+        ("As you know the plan changed.", vec![]),
+        ("You know the guy from the shop?", vec![]),
+        ("I don't know if you know how it is.", vec![]),
+        ("Um, do you know, uh, where it is?", vec![0..1, 4..5]),
+    ] {
+        assert_eq!(find_fillers(&said(text), &defaults), want, "{text}");
+    }
 }

@@ -339,11 +339,73 @@ pub fn pause_ranges(words: &[SeqWord], min: Tick, keep: Tick, rate: FrameRate) -
 }
 
 /// The default filler words and phrases (configurable in preferences and per command).
-pub const DEFAULT_FILLERS: &[&str] = &["um", "uh", "umm", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"];
+pub const DEFAULT_FILLERS: &[&str] = &["um", "uh", "umm", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm", "you know"];
+
+/// Words before a phrase that make it part of the sentence ("do you know", "as you know", "what I
+/// mean"), unless a comma or a full stop sets the phrase off from them.
+const PHRASE_IN_SENTENCE_AFTER: &[&str] = &[
+    "do", "does", "did", "dont", "doesnt", "didnt", "if", "as", "would", "wouldnt", "could", "couldnt", "will", "wont", "can", "cant", "should", "shouldnt",
+    "what", "how", "whether", "because", "that", "who", "whom", "when", "where", "why", "than",
+];
+
+/// Words after a phrase that make it part of the sentence ("you know the guy", "you know how it
+/// is", "I mean it"), unless a comma or a full stop sets the phrase off from them.
+const PHRASE_IN_SENTENCE_BEFORE: &[&str] = &[
+    "that",
+    "how",
+    "why",
+    "where",
+    "who",
+    "whom",
+    "when",
+    "whether",
+    "if",
+    "it",
+    "him",
+    "her",
+    "them",
+    "me",
+    "us",
+    "this",
+    "these",
+    "those",
+    "about",
+    "the",
+    "a",
+    "an",
+    "my",
+    "your",
+    "his",
+    "their",
+    "our",
+    "anything",
+    "something",
+    "nothing",
+    "everything",
+    "anyone",
+    "someone",
+    "everyone",
+];
+
+/// Whether `text` ends with punctuation that sets what follows apart: a comma, a full stop and
+/// the like, before any closing quote or bracket.
+fn sets_apart(text: &str) -> bool {
+    text.trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', ')', ']']).ends_with([',', '.', '?', '!', ';', ':', '\u{2026}', '\u{2014}', '-'])
+}
+
+/// Whether the filler phrase at `words[a..b]` (two words or more) reads as part of its sentence:
+/// a word from [`PHRASE_IN_SENTENCE_AFTER`] just before it, or one from
+/// [`PHRASE_IN_SENTENCE_BEFORE`] just after it, with no punctuation between.
+fn phrase_in_sentence(words: &[SeqWord], norm: &[String], a: usize, b: usize) -> bool {
+    let before = a > 0 && !sets_apart(&words[a - 1].text) && PHRASE_IN_SENTENCE_AFTER.contains(&norm[a - 1].replace(['\'', '\u{2019}'], "").as_str());
+    let after = b < words.len() && !sets_apart(&words[b - 1].text) && PHRASE_IN_SENTENCE_BEFORE.contains(&norm[b].as_str());
+    before || after
+}
 
 /// Filler words: word index ranges matching one of `fillers` (each a word or a phrase such as
 /// "you know"; case and punctuation ignored), and every filler mark
-/// ([`filmcraft_project::transcript::FILLER_MARK`]).
+/// ([`filmcraft_project::transcript::FILLER_MARK`]). A phrase that reads as part of its sentence
+/// ("do you know what…", "you know the guy") is left out.
 pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Range<usize>> {
     let norm: Vec<String> = words.iter().map(SeqWord::normalized).collect();
     let mut phrases: Vec<Vec<String>> = fillers
@@ -362,8 +424,11 @@ pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Rang
             continue;
         }
         // a phrase does not run into a filler mark: the mark is a filler of its own
+        // a phrase that is part of its sentence ("do you know what") is not a filler there
         let hit = phrases.iter().find(|p| {
-            i + p.len() <= norm.len() && p.iter().enumerate().all(|(k, w)| norm[i + k] == *w && words[i + k].text != filmcraft_project::transcript::FILLER_MARK)
+            i + p.len() <= norm.len()
+                && p.iter().enumerate().all(|(k, w)| norm[i + k] == *w && words[i + k].text != filmcraft_project::transcript::FILLER_MARK)
+                && (p.len() < 2 || !phrase_in_sentence(words, &norm, i, i + p.len()))
         });
         match hit {
             Some(p) => {
