@@ -131,8 +131,8 @@ with the mouse and keys) are the GUI's.
   and comment; click to go there; double-click or right-click to edit, right-click to delete.
   Right-click a word ▸ Add marker puts one there. They can be left out from the menu (Show ▸
   Markers).
-- **Sections**: a marker with a duration is a section of the text. Its words are tinted in the
-  marker's colour, its name (or "Section") is written where they begin, in a frame of that colour
+- **Sections**: a marker with a duration is a section of the text. Its words, and the spaces
+  between them on a line, are tinted in the marker's colour, so a section reads as one band; its name (or "Section") is written where they begin, in a frame of that colour
   with the marker's glyph, and a closing bracket follows its last word, so a section shows without
   its colour too. The tint is as strong as it can be while the words on it keep 4.5 to 1 contrast
   in every theme; on it every word is in the plain text colour (filler words keep their italics,

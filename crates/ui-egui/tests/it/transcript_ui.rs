@@ -1291,3 +1291,21 @@ fn selected_words_are_moved_with_the_keys() {
     assert_eq!(words(&mut d), "Hello um there friend. Yes really.");
     assert!(d.harness.state().ui.status.contains("end"), "{}", d.harness.state().ui.status);
 }
+
+/// A section reads as one band: its tint goes on across the spaces between its words on a line,
+/// and stops where the section does.
+#[test]
+fn a_sections_tint_runs_across_the_spaces_between_its_words() {
+    let (mut d, _) = talk();
+    d.ok("engine.execute", json!({"command": "transcript.markSection", "params": {"from": 0, "to": 2, "name": "Open"}}));
+    d.frames(3);
+    let rect = |d: &mut Driver, id: &str| d.find_element(id).map(|e| crate::support::rect_of(&e));
+    for i in [1, 2] {
+        let gap = rect(&mut d, &format!("text.transcript.sectionGap.{i}")).unwrap_or_else(|| panic!("no tint before word {i}"));
+        let (a, b) = (rect(&mut d, &format!("text.transcript.word.{}", i - 1)).unwrap(), rect(&mut d, &format!("text.transcript.word.{i}")).unwrap());
+        assert!((gap[0] - (a[0] + a[2])).abs() < 0.5 && (gap[0] + gap[2] - b[0]).abs() < 0.5, "the tint spans the space: {a:?} {gap:?} {b:?}");
+    }
+    for i in [0, 3, 4] {
+        assert!(rect(&mut d, &format!("text.transcript.sectionGap.{i}")).is_none(), "no tint before word {i}");
+    }
+}

@@ -661,6 +661,9 @@ struct Asked {
     cancel_edit: bool,
     /// The words drawn this frame and where (in the list's scrolled space).
     drawn: Vec<(usize, Rect)>,
+    /// The last word drawn on a section's tint: its index, the section, its rectangle and where
+    /// the next widget goes after it (another widget drawn since breaks the band).
+    band: Option<(usize, usize, Rect, egui::Pos2)>,
 }
 
 /// What the tab reads this frame, or `None` when the transcript has no words.
@@ -1595,8 +1598,25 @@ fn word(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &S
     // the tab draws its own selection; the label does not also select its text. A word is never
     // broken over two lines: one that does not fit starts the next line whole, so its rectangle
     // (what a click, a drag and the element list test) covers that word and no other
+    let cursor = ui.cursor().min;
     let resp = ui.add(egui::Label::new(text).selectable(false).wrap_mode(egui::TextWrapMode::Extend).sense(Sense::click_and_drag()));
     app.auto.add(&format!("text.transcript.word.{i}"), resp.rect, &w.text);
+    // a section reads as one band: its tint goes on across the space between two of its words
+    // on one line (not over a pause mark or a marker drawn between them)
+    if let (true, Some(k), Some(fill)) = (on_tint, section, tint)
+        && let Some((j, kj, before, after)) = out.band
+        && j + 1 == i
+        && kj == k
+        && after == cursor
+    {
+        let (top, bottom) = (before.min.y.max(resp.rect.min.y), before.max.y.min(resp.rect.max.y));
+        if resp.rect.min.x > before.max.x && bottom > top {
+            let gap = Rect::from_min_max(pos2(before.max.x, top), pos2(resp.rect.min.x, bottom));
+            ui.painter().rect_filled(gap, 0.0, fill);
+            app.auto.add(&format!("text.transcript.sectionGap.{i}"), gap, &lay.marks[k].marker.name);
+        }
+    }
+    out.band = section.filter(|_| on_tint).map(|k| (i, k, resp.rect, ui.cursor().min));
     // assistive technology reads each word as an option of the list, with whether it is selected
     let selected = cx.selected(i);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &w.text));
