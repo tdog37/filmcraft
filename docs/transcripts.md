@@ -22,7 +22,7 @@ the control channel and MCP agents can do the same.
 
 | Command | What it does |
 |---|---|
-| `transcript.generate` | Transcribe media items (`items`, else the Project selection, else the media of the sequence's audio clips). Params: `model` (default `whisper-base`), `language` (`auto` = detect), `diarize`, `maxSpeakers`. One undo step. |
+| `transcript.generate` | Transcribe media items (`items`, else the Project selection, else the media of the sequence's audio clips). Params: `model` (default `whisper-base`), `language` (`auto` = detect), `diarize`, `maxSpeakers`, `align` (see [Forced alignment](#forced-alignment)). One undo step. |
 | `transcript.set` | Store a transcript you bring (JSON: `language`, `speakers`, `words` with `text`/`start`/`end`/`speaker`); it is sorted and made well formed. |
 | `transcript.delete` | Remove transcripts. |
 | `transcript.inspect` | The sequence transcript: words (index, text, sequence times, speaker, clip), paragraphs, speakers, the word at the playhead. |
@@ -69,6 +69,28 @@ If recognition fails, the clips stay placed and a warning appears in the Events 
 Without `speech-download`, `transcript.downloadModel` is disabled the same way. Transcripts can
 still be imported with `transcript.set` and edited with every other command. Hosts and tests can
 install any recogniser in `Session::transcriber`, which enables transcription in any build.
+
+### Forced alignment
+
+An optional second pass re-times the recogniser's words against the audio with a classical
+GMM-HMM acoustic model, the way a forced aligner does (`filmcraft_speech::align`; the module docs
+give the recipe). It is off by default. `transcript.generate {"align": "<folder>"}` runs it with
+the model in that folder; `"align": true` uses `$FILMCRAFT_ALIGNER`, else `<data dir>/models/aligner`;
+`"align": false` turns it off. Without `align`, setting `FILMCRAFT_ALIGNER` to a model folder turns
+it on for every transcription, automatic ones included. The words, their text and the transcript
+format stay the same; only start and end times move, in 10 ms steps. Words it cannot place (no
+letters, or a piece of speech with no path through the model) keep their times, and words not in
+the dictionary are aligned as unknown speech. The result reports `aligned: {placed, kept, unknown}`
+per item.
+
+The folder holds a Kaldi-format triphone model with LDA features and a pronunciation dictionary in
+the Montreal Forced Aligner's format: `final.alimdl` (or `final.mdl`), `tree`, `lda.mat`,
+`phones.txt`, optionally `meta.json`, and one `*.dict`. MFA's `english_us_arpa` 3.0 acoustic model
+and its dictionary (both CC BY 4.0, from MFA's model repository) fit. Nothing is bundled or
+downloaded: the files are the user's to fetch, and attribution is theirs to keep with them.
+
+Alignment runs at a few hundred times real time on the CPU. Its unit tests run on a tiny model
+and audio generated in code, so CI needs no files.
 
 ### Models
 
