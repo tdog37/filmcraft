@@ -301,11 +301,29 @@ fn transcriber(s: &Session, p: &Value) -> Result<Arc<dyn Transcriber>> {
     filmcraft_speech::load(&dir, model).map_err(speech_err)
 }
 
+/// The forced aligner's model folder for `transcript.generate`, if it is to run: `align` names
+/// the folder, or is `true` for `FILMCRAFT_ALIGNER` (else the speech models folder's `aligner`)
+/// or `false` for none; without `align`, `FILMCRAFT_ALIGNER` turns it on when set.
+fn aligner_dir(p: &Value) -> Result<Option<std::path::PathBuf>> {
+    let env = || std::env::var_os("FILMCRAFT_ALIGNER").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    match p.get("align") {
+        None | Some(Value::Null) => Ok(env()),
+        Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => env()
+            .or_else(|| models_dir().map(|d| d.join("aligner")))
+            .map(Some)
+            .ok_or_else(|| EngineError::Other("no data directory for the aligner model".into())),
+        Some(Value::String(d)) if !d.is_empty() => Ok(Some(d.into())),
+        Some(_) => Err(bad("transcript.generate", "`align` is true, false or the aligner model's folder")),
+    }
+}
+
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let items = targets(s, p);
     if items.is_empty() {
         return Err(bad("transcript.generate", "nothing to transcribe (pass `items`, select clips, or open a sequence with audio)"));
     }
+    let aligner = aligner_dir(p)?.map(|d| filmcraft_speech::align::load_cached(&d)).transpose().map_err(speech_err)?;
     let t = transcriber(s, p)?;
     // Settings ▸ Media Analysis & Transcription: language (or auto-detect) and speaker labelling
     let ma = &s.prefs.media_analysis;
@@ -321,6 +339,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut done: Vec<(ItemId, Transcript)> = Vec::new();
     let mut skipped = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
+    let mut aligned = Vec::new();
     for item in items {
         let audio = match item_audio(s, item) {
             Ok(Some(audio)) => audio,
@@ -337,6 +356,14 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut tr = t.transcribe(&audio, &opts, &mut |_, _| true).map_err(speech_err)?;
         tr.normalize();
+        // re-time the recogniser's words; the ones it cannot place keep their times, which the
+        // recogniser has already tightened to the voicing (`vad::tighten_words`), so the aligner's
+        // times are final for the words it places
+        aligned.push(aligner.as_ref().map(|a| {
+            let r = a.align(&audio, &mut tr.words);
+            tr.normalize();
+            json!({"placed": r.placed, "kept": r.kept, "unknown": r.unknown})
+        }));
         done.push((item, tr));
     }
     if done.is_empty() {
@@ -348,7 +375,14 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let report: Vec<Value> = done
         .iter()
-        .map(|(i, t)| json!({"item": i.0, "words": t.words.len(), "speakers": t.speakers.len(), "language": t.language, "source": t.source}))
+        .zip(aligned)
+        .map(|((i, t), a)| {
+            let mut v = json!({"item": i.0, "words": t.words.len(), "speakers": t.speakers.len(), "language": t.language, "source": t.source});
+            if let Some(a) = a {
+                v["aligned"] = a;
+            }
+            v
+        })
         .collect();
     s.edit("Transcribe", move |pr, _| {
         for (i, t) in done {
@@ -825,7 +859,7 @@ fn base_commands() -> Vec<CommandSpec> {
             "transcript.generate",
             "Transcribe…",
             &["Sequence", "Transcript"],
-            r#"{"items":[id]?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?}"#,
+            r#"{"items":[id]?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?,"align":bool|"folder"?}"#,
             can_transcribe,
             generate,
             true,

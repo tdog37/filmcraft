@@ -422,3 +422,18 @@ impl MediaSource for UnsupportedVideoWithAudio {
         self.inner.audio(start, frames, sample_rate)
     }
 }
+
+#[test]
+fn generate_re_times_words_only_when_asked() {
+    let (mut s, item, _) = session();
+    let r = s.execute("transcript.generate", json!({"items": [item.0], "align": false})).unwrap();
+    assert!(r["items"][0].get("aligned").is_none(), "off: the recogniser's words as they came: {r}");
+    let before = s.project.transcripts[&item].clone();
+    // a folder without a model is refused before anything is transcribed, and nothing changes
+    let dir = tempfile::tempdir().unwrap();
+    let e = s.execute("transcript.generate", json!({"items": [item.0], "align": dir.path()})).unwrap_err().to_string();
+    assert!(e.contains("no aligner model"), "{e}");
+    let e = s.execute("transcript.generate", json!({"items": [item.0], "align": 3})).unwrap_err().to_string();
+    assert!(e.contains("`align`"), "{e}");
+    assert!(Arc::ptr_eq(&s.project.transcripts[&item], &before));
+}
