@@ -15,10 +15,10 @@
 //! ([`find_pauses`], [`find_fillers`]) produce many ranges that [`ripple_delete_ranges`] removes in
 //! one pass, right to left. Captions come from [`caption_blocks`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use filmcraft_project::{Caption, ClipId, ItemId, Sequence, TrackId, Transcript};
+use filmcraft_project::{Caption, ClipId, ItemId, Project, Sequence, TrackId, TrackItem, Transcript};
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
 
 use crate::EditCtx;
@@ -59,53 +59,160 @@ fn ticks(t: f64) -> Tick {
     Tick(t.round() as i64)
 }
 
-/// The sequence transcript: words of every transcribed clip on the audio tracks, in sequence
-/// time order (see the module docs for the rules).
+fn has_animated_time_remap(it: &TrackItem) -> bool {
+    it.effects.iter().any(|e| e.enabled && e.effect == "time_remap" && e.params.values().any(filmcraft_project::Param::is_animated))
+}
+
+fn clip_playable(it: &TrackItem) -> bool {
+    it.enabled && !it.reverse && it.frame_hold.is_none() && it.speed.is_finite() && it.speed > 0.0 && !has_animated_time_remap(it)
+}
+
+fn track_audible(track: &filmcraft_project::Track, any_solo: bool) -> bool {
+    track.enabled && !track.muted && (!any_solo || track.solo)
+}
+
+/// The sequence transcript: words of every transcribed clip on the audible audio tracks, in
+/// sequence time order (see the module docs for the rules).
 pub fn sequence_words(seq: &Sequence, transcripts: &Transcripts) -> Vec<SeqWord> {
-    let mut out: Vec<SeqWord> = Vec::new();
-    // timeline ranges already served by a higher track's transcribed clips
-    let mut claimed = Coverage::default();
-    for (ti, track) in seq.audio_tracks.iter().enumerate() {
-        let mut mine = Vec::new();
-        for it in &track.items {
-            if !it.enabled || it.reverse || it.frame_hold.is_some() || it.speed <= 0.0 {
-                continue;
-            }
-            let Some(tr) = transcripts.get(&it.item) else { continue };
-            mine.push(it.range());
-            let speed = it.speed;
-            let media_end = it.source_in + ticks(it.duration.0 as f64 * speed);
-            let to_tl = |m: Tick| it.start + ticks((m - it.source_in).0 as f64 / speed);
-            for wi in tr.words_in(TimeRange::from_bounds(it.source_in, media_end.max(it.source_in))) {
-                let w = &tr.words[wi];
-                let (a, b) = (to_tl(w.start), to_tl(w.end.max(w.start)));
-                let mid = Tick(a.0 + (b.0 - a.0) / 2);
-                if mid < it.start || mid >= it.end() || claimed.contains(mid) {
-                    continue;
-                }
-                out.push(SeqWord {
-                    text: w.text.clone(),
-                    start: a.max(it.start),
-                    end: b.min(it.end()).max(a.max(it.start)),
-                    clip: it.id,
-                    item: it.item,
-                    index: wi,
-                    track: ti,
-                    speaker: tr.speaker_name(w),
-                    confidence: w.confidence,
-                    para: w.para,
-                });
-            }
-        }
-        claimed.add(mine);
-    }
+    let mut out = collect_sequence_words(seq, transcripts, None, 0);
     out.sort_by_key(|w| (w.start, w.track));
     capitalise_sentence_starts(&mut out);
     out
 }
 
+/// Like [`sequence_words`], resolving subclips to their parent media and recursively flattening
+/// nested / multi-camera sequences.
+pub fn sequence_words_in_project(project: &Project, seq: &Sequence) -> Vec<SeqWord> {
+    let mut out = collect_sequence_words(seq, &project.transcripts, Some(project), 0);
+    out.sort_by_key(|w| (w.start, w.track));
+    capitalise_sentence_starts(&mut out);
+    out
+}
+
+/// Fast O(clips) check for whether the sequence currently has at least one transcript word.
+pub fn has_sequence_words(project: &Project, seq: &Sequence) -> bool {
+    has_sequence_words_depth(project, seq, 0)
+}
+
+fn has_sequence_words_depth(project: &Project, seq: &Sequence, depth: usize) -> bool {
+    if project.transcripts.is_empty() || depth > 8 {
+        return false;
+    }
+    let any_solo = seq.audio_tracks.iter().any(|t| t.solo);
+    for track in &seq.audio_tracks {
+        if !track_audible(track, any_solo) {
+            continue;
+        }
+        for it in &track.items {
+            if !clip_playable(it) {
+                continue;
+            }
+            if let Some((media_id, _, _)) = project.resolve_media(it.item) {
+                let Some(tr) = project.transcripts.get(&media_id) else { continue };
+                let media_end = it.source_in + ticks(it.duration.0 as f64 * it.speed);
+                let to_tl = |m: Tick| it.start + ticks((m - it.source_in).0 as f64 / it.speed);
+                for wi in tr.words_in(TimeRange::from_bounds(it.source_in, media_end.max(it.source_in))) {
+                    let w = &tr.words[wi];
+                    let (a, b) = (to_tl(w.start), to_tl(w.end.max(w.start)));
+                    let mid = Tick(a.0 + (b.0 - a.0) / 2);
+                    if mid >= it.start && mid < it.end() {
+                        return true;
+                    }
+                }
+            } else if let Some(nested) = project.sequence(it.item)
+                && has_sequence_words_depth(project, nested, depth + 1)
+            {
+                let nested_words = collect_sequence_words(nested, &project.transcripts, Some(project), depth + 1);
+                let to_tl = |m: Tick| it.start + ticks((m - it.source_in).0 as f64 / it.speed);
+                if nested_words.iter().any(|w| {
+                    let (a, b) = (to_tl(w.start), to_tl(w.end.max(w.start)));
+                    let mid = Tick(a.0 + (b.0 - a.0) / 2);
+                    mid >= it.start && mid < it.end()
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_sequence_words(seq: &Sequence, transcripts: &Transcripts, project: Option<&Project>, depth: usize) -> Vec<SeqWord> {
+    let mut out: Vec<SeqWord> = Vec::new();
+    let any_solo = seq.audio_tracks.iter().any(|t| t.solo);
+    // Deduplicate only duplicate/split-mono tracks of the SAME media item so multi-mic / dual-ISO
+    // recordings (Host lav on A1, Guest lav on A2) keep every speaker's dialogue.
+    let mut claimed: HashMap<ItemId, Coverage> = HashMap::new();
+    for (ti, track) in seq.audio_tracks.iter().enumerate() {
+        if !track_audible(track, any_solo) {
+            continue;
+        }
+        let mut mine: HashMap<ItemId, Vec<TimeRange>> = HashMap::new();
+        for it in &track.items {
+            if !clip_playable(it) {
+                continue;
+            }
+            let resolved_media = match project {
+                Some(proj) => proj.resolve_media(it.item).map(|(root, _, _)| root),
+                None => Some(it.item),
+            };
+            if let Some(media_id) = resolved_media {
+                let Some(tr) = transcripts.get(&media_id) else { continue };
+                mine.entry(media_id).or_default().push(it.range());
+                let cov = claimed.get(&media_id);
+                let speed = it.speed;
+                let media_end = it.source_in + ticks(it.duration.0 as f64 * speed);
+                let to_tl = |m: Tick| it.start + ticks((m - it.source_in).0 as f64 / speed);
+                for wi in tr.words_in(TimeRange::from_bounds(it.source_in, media_end.max(it.source_in))) {
+                    let w = &tr.words[wi];
+                    let (a, b) = (to_tl(w.start), to_tl(w.end.max(w.start)));
+                    let mid = Tick(a.0 + (b.0 - a.0) / 2);
+                    if mid < it.start || mid >= it.end() || cov.is_some_and(|c| c.contains(mid)) {
+                        continue;
+                    }
+                    out.push(SeqWord {
+                        text: w.text.clone(),
+                        start: a.max(it.start),
+                        end: b.min(it.end()).max(a.max(it.start)),
+                        clip: it.id,
+                        item: media_id,
+                        index: wi,
+                        track: ti,
+                        speaker: tr.speaker_name(w),
+                        confidence: w.confidence,
+                        para: w.para,
+                    });
+                }
+            } else if depth < 8
+                && let Some(proj) = project
+                && let Some(nested) = proj.sequence(it.item)
+            {
+                let nested_words = collect_sequence_words(nested, transcripts, Some(proj), depth + 1);
+                let speed = it.speed;
+                let to_tl = |m: Tick| it.start + ticks((m - it.source_in).0 as f64 / speed);
+                for nw in nested_words {
+                    let (a, b) = (to_tl(nw.start), to_tl(nw.end.max(nw.start)));
+                    let mid = Tick(a.0 + (b.0 - a.0) / 2);
+                    if mid < it.start || mid >= it.end() || claimed.get(&nw.item).is_some_and(|c| c.contains(mid)) {
+                        continue;
+                    }
+                    mine.entry(nw.item).or_default().push(it.range());
+                    out.push(SeqWord { start: a.max(it.start), end: b.min(it.end()).max(a.max(it.start)), clip: it.id, track: ti, ..nw });
+                }
+            }
+        }
+        for (media_id, ranges) in mine {
+            claimed.entry(media_id).or_default().add(ranges);
+        }
+    }
+    out
+}
+
 /// Abbreviations whose full stop does not end a sentence (lower case, outer punctuation trimmed).
-const ABBREVIATIONS: &[&str] = &["mr", "mrs", "ms", "dr", "prof", "st", "sr", "jr", "vs", "e.g", "i.e", "cf", "approx"];
+const ABBREVIATIONS: &[&str] = &[
+    "mr", "mrs", "ms", "dr", "prof", "st", "sr", "jr", "vs", "e.g", "i.e", "cf", "approx", "u.s", "u.s.a", "u.k", "a.m", "p.m", "etc", "inc", "ltd", "corp",
+    "fig", "no", "vol",
+];
 
 /// Whether `text` ends a sentence: a full stop, question or exclamation mark or an ellipsis at its
 /// end (before any closing quote or bracket), unless it is an abbreviation such as "Mr.".
@@ -137,7 +244,7 @@ pub fn capitalise_sentence_starts(words: &mut [SeqWord]) {
     for i in 0..words.len() {
         if i > 0 {
             let (before, w) = (&words[i - 1], &words[i]);
-            let speaker = w.speaker.is_some() && w.speaker != before.speaker;
+            let speaker = w.speaker != before.speaker;
             start = start || ends_sentence(&before.text) || speaker || w.para == Some(true);
         }
         if words[i].text == filmcraft_project::transcript::FILLER_MARK {
@@ -197,10 +304,15 @@ impl Coverage {
 }
 
 /// Index of the word being spoken at `t` (the last word starting at or before `t` whose end is
-/// after `t`).
+/// after `t`, including an overlapping word from another audio track).
 pub fn word_at(words: &[SeqWord], t: Tick) -> Option<usize> {
     let i = words.partition_point(|w| w.start <= t).checked_sub(1)?;
-    (t < words[i].end).then_some(i)
+    if t < words[i].end {
+        return Some(i);
+    }
+    // Check earlier words that may overlap from another track (bounded scan for O(1) typical cost).
+    let lo = i.saturating_sub(64);
+    (lo..i).rev().find(|&j| t < words[j].end)
 }
 
 /// Paragraphs (Text panel segments): runs of words split where the speaker changes or at a pause
@@ -233,9 +345,10 @@ pub struct SearchOptions {
     pub match_case: bool,
 }
 
-/// `s` without the punctuation and symbols around it, capitals kept.
+/// `s` without the punctuation and symbols around it, capitals and combining marks kept.
 fn trim_word(s: &str) -> String {
-    s.trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+    let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    s.trim_end_matches(|c: char| !c.is_alphanumeric() && !filmcraft_project::transcript::is_combining_mark(c)).to_string()
 }
 
 /// Matches of `query` (one or more words, case and punctuation ignored; the last query word may be
@@ -310,7 +423,8 @@ pub fn replaced_text(first: &str, last: &str, query_last: &str, with: &str) -> S
 /// Timeline range of words `a..=b`, snapped outward to frames.
 pub fn word_range(words: &[SeqWord], a: usize, b: usize, rate: FrameRate) -> Option<TimeRange> {
     let (a, b) = (a.min(b), a.max(b));
-    let (s, e) = (words.get(a)?.start, words.get(b)?.end);
+    let s = words.get(a)?.start;
+    let e = words.get(a..=b)?.iter().map(|w| w.end).max()?;
     let s = rate.snap(s);
     let mut e2 = rate.snap(e);
     if e2 < e || e2 <= s {
@@ -399,6 +513,7 @@ const PHRASE_IN_SENTENCE_AFTER: &[&str] = &[
 /// is", "I mean it"), unless a comma or a full stop sets the phrase off from them.
 const PHRASE_IN_SENTENCE_BEFORE: &[&str] = &[
     "that",
+    "what",
     "how",
     "why",
     "where",
@@ -455,6 +570,24 @@ const HABIT_PAUSE_SECONDS: f64 = 0.4;
 /// Words after "so" that make it part of the sentence: "so that", "so much", "so good".
 const SO_MEANS_BEFORE: &[&str] = &[
     "that",
+    "what",
+    "am",
+    "is",
+    "are",
+    "was",
+    "were",
+    "do",
+    "does",
+    "did",
+    "can",
+    "could",
+    "will",
+    "would",
+    "be",
+    "should",
+    "have",
+    "has",
+    "had",
     "much",
     "many",
     "far",
@@ -655,6 +788,12 @@ fn bare(norm: &str) -> String {
     norm.replace(['\'', '\u{2019}'], "")
 }
 
+/// Words ending in "ly" that are nouns/names/non-intensifiers rather than "-ly" adverbs.
+const NOT_ADVERB_LY: &[&str] = &[
+    "only", "family", "kelly", "billy", "molly", "sally", "emily", "holly", "rally", "belly", "jelly", "silly", "bully", "folly", "tally", "alley", "valley",
+    "trolley", "apply", "reply", "supply", "july", "italy",
+];
+
 /// Whether "so" or "like" at `i` is a verbal habit rather than a word of the sentence. Any other
 /// word: always (the filler list decides).
 ///
@@ -676,7 +815,8 @@ fn habit(words: &[SeqWord], norm: &[String], i: usize) -> bool {
     let next = if last { "" } else { norm[i + 1].as_str() };
     match norm[i].as_str() {
         "so" => {
-            (starts && (apart_after || !SO_MEANS_BEFORE.contains(&next) && !(next.len() > 4 && next.ends_with("ly"))))
+            let is_adverb_ly = next.chars().count() > 4 && next.ends_with("ly") && !NOT_ADVERB_LY.contains(&next);
+            (starts && (apart_after || !SO_MEANS_BEFORE.contains(&next) && !is_adverb_ly))
                 || (apart_before && apart_after)
                 || (apart_after && SO_TRAILS_AFTER.contains(&prev.as_str()))
         }
@@ -685,9 +825,12 @@ fn habit(words: &[SeqWord], norm: &[String], i: usize) -> bool {
                 return false;
             }
             let quote = !last && words[i + 1].text.starts_with(['"', '\u{201c}']);
+            // Quotative "was like, no" / "I'm like, ..." introduces a following reaction or quote,
+            // never a sentence-ending comparison ("what it was like.", "what she's like.").
+            let introduces_quote = !last && !ends_sentence(&words[i].text) && (apart_after || quote) && LIKE_QUOTES_AFTER.contains(&prev.as_str());
             (apart_before && apart_after)
                 || (!apart_after && (amount(next) || matches!(next, "a" | "an") && norm.get(i + 2).is_some_and(|n| amount(n))))
-                || ((apart_after || quote) && LIKE_QUOTES_AFTER.contains(&prev.as_str()))
+                || introduces_quote
                 || next == "like"
         }
         _ => true,
@@ -696,28 +839,35 @@ fn habit(words: &[SeqWord], norm: &[String], i: usize) -> bool {
 
 /// Filler words: word index ranges matching one of `fillers` (each a word or a phrase such as
 /// "you know"; case and punctuation ignored), and every filler mark
-/// ([`filmcraft_project::transcript::FILLER_MARK`]). A phrase that reads as part of its sentence
-/// ("do you know what…", "you know the guy") is left out, and so is "so" or "like" where it is a
-/// word of the sentence (see `habit`).
-///
-/// Each filler is judged as if the fillers around it were already cut, so cutting every one
-/// leaves none to list: "Yeah. um Like, …" lists "Like," with "um", and "you um know" is one
-/// filler. The list is found again with the words found so far taken out (later words moved up
-/// by the time cut, as a ripple delete does) until it finds no more.
+/// ([`filmcraft_project::transcript::FILLER_MARK`]).
 pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Range<usize>> {
+    find_fillers_for_language(words, fillers, "en")
+}
+
+/// Like [`find_fillers`], gating English-specific habit heuristics (`"so"`, `"like"`, `"you know"`)
+/// on English (or unspecified) language so non-English transcripts are not damaged.
+pub fn find_fillers_for_language(words: &[SeqWord], fillers: &[String], language: &str) -> Vec<std::ops::Range<usize>> {
+    let english = language.is_empty() || language.eq_ignore_ascii_case("en");
+    let using_defaults = fillers.len() == DEFAULT_FILLERS.len() && fillers.iter().zip(DEFAULT_FILLERS).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    const UNIVERSAL_FILLERS: &[&str] = &["um", "uh", "er", "erm", "ah", "hmm", "uh-huh", "mm", "mmm"];
     let mut phrases: Vec<Vec<String>> = fillers
         .iter()
+        .filter(|f| english || !using_defaults || UNIVERSAL_FILLERS.iter().any(|u| f.eq_ignore_ascii_case(u)))
         .map(|f| f.split_whitespace().map(filmcraft_project::transcript::normalize_word).filter(|s| !s.is_empty()).collect::<Vec<_>>())
         .filter(|p| !p.is_empty())
         .collect();
     // longest phrases first, so "you know" wins over a lone "you"
     phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut by_first: HashMap<&str, Vec<&[String]>> = HashMap::new();
+    for p in &phrases {
+        by_first.entry(p[0].as_str()).or_default().push(p.as_slice());
+    }
+    let mut raw: Vec<std::ops::Range<usize>> = Vec::new();
     let mut gone = vec![false; words.len()];
     // each round only adds words, and a few rounds settle any real transcript
     for _ in 0..8 {
-        let mut kept = Vec::new();
-        let mut view = Vec::new();
+        let mut kept = Vec::with_capacity(words.len());
+        let mut view = Vec::with_capacity(words.len());
         let mut cut = 0;
         for (i, w) in words.iter().enumerate() {
             if gone[i] {
@@ -729,24 +879,49 @@ pub fn find_fillers(words: &[SeqWord], fillers: &[String]) -> Vec<std::ops::Rang
             kept.push(i);
             view.push(w);
         }
-        let found = fillers_once(&view, &phrases);
+        let found = fillers_once(&view, &by_first, english);
         if found.is_empty() {
             break;
         }
         for h in found {
-            // back to the words as they are: a filler found across cut words takes them in
             let r = kept[h.start]..kept[h.end - 1] + 1;
-            out.retain(|o| !(r.start <= o.start && o.end <= r.end));
             gone[r.clone()].fill(true);
-            out.push(r);
+            raw.push(r);
         }
     }
-    out.sort_by_key(|r| r.start);
+    // Remove spans subsumed by a wider span (e.g. "um" inside "you um know") in O(H log H).
+    raw.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(raw.len());
+    for r in raw {
+        if out.last().is_some_and(|prev| prev.start <= r.start && r.end <= prev.end) {
+            continue;
+        }
+        out.push(r);
+    }
     out
 }
 
+/// Whether consecutive words `words[a..b]` belong to one continuous clause (no internal sentence/
+/// clause punctuation, speaker change, manual paragraph break, or pause >= `HABIT_PAUSE_SECONDS`).
+fn phrase_contiguous(words: &[SeqWord], a: usize, b: usize) -> bool {
+    let pause = Tick::from_seconds_f64(HABIT_PAUSE_SECONDS);
+    for k in a..b.saturating_sub(1) {
+        if sets_apart(&words[k].text) {
+            return false;
+        }
+        let next = &words[k + 1];
+        if next.para == Some(true) || (next.speaker != words[k].speaker && (next.speaker.is_some() || words[k].speaker.is_some())) {
+            return false;
+        }
+        if next.start - words[k].end >= pause {
+            return false;
+        }
+    }
+    true
+}
+
 /// One pass of [`find_fillers`] over `words` as they are.
-fn fillers_once(words: &[SeqWord], phrases: &[Vec<String>]) -> Vec<std::ops::Range<usize>> {
+fn fillers_once(words: &[SeqWord], by_first: &HashMap<&str, Vec<&[String]>>, english: bool) -> Vec<std::ops::Range<usize>> {
     let norm: Vec<String> = words.iter().map(SeqWord::normalized).collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -756,12 +931,16 @@ fn fillers_once(words: &[SeqWord], phrases: &[Vec<String>]) -> Vec<std::ops::Ran
             i += 1;
             continue;
         }
-        // a phrase does not run into a filler mark: the mark is a filler of its own
-        // a phrase that is part of its sentence ("do you know what") is not a filler there
-        let hit = phrases.iter().find(|p| {
-            i + p.len() <= norm.len()
-                && p.iter().enumerate().all(|(k, w)| norm[i + k] == *w && words[i + k].text != filmcraft_project::transcript::FILLER_MARK)
-                && if p.len() < 2 { habit(words, &norm, i) } else { !phrase_in_sentence(words, &norm, i, i + p.len()) }
+        let hit = by_first.get(norm[i].as_str()).and_then(|cands| {
+            cands.iter().copied().find(|p| {
+                i + p.len() <= norm.len()
+                    && p.iter().enumerate().all(|(k, w)| norm[i + k] == *w && words[i + k].text != filmcraft_project::transcript::FILLER_MARK)
+                    && if p.len() < 2 {
+                        !english || habit(words, &norm, i)
+                    } else {
+                        phrase_contiguous(words, i, i + p.len()) && (!english || !phrase_in_sentence(words, &norm, i, i + p.len()))
+                    }
+            })
         });
         match hit {
             Some(p) => {
@@ -774,11 +953,21 @@ fn fillers_once(words: &[SeqWord], phrases: &[Vec<String>]) -> Vec<std::ops::Ran
     out
 }
 
-/// Timeline ranges removing the filler words `hits`: each word range snapped to the nearest frames
-/// (never into the neighbouring words' frames).
+/// Timeline ranges removing the filler words `hits`: adjacent hits are coalesced first so two
+/// consecutive fillers never strand a 1-frame blip between them, and each span snaps to the
+/// nearest frames (never into the neighbouring kept words' frames).
 pub fn filler_ranges(words: &[SeqWord], hits: &[std::ops::Range<usize>], rate: FrameRate) -> Vec<TimeRange> {
+    let mut sorted: Vec<std::ops::Range<usize>> = hits.iter().filter(|h| !h.is_empty() && h.end <= words.len()).cloned().collect();
+    sorted.sort_by_key(|h| h.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(sorted.len());
+    for h in sorted {
+        match merged.last_mut() {
+            Some(prev) if h.start <= prev.end => prev.end = prev.end.max(h.end),
+            _ => merged.push(h),
+        }
+    }
     let mut out = Vec::new();
-    for h in hits {
+    for h in merged {
         let (a, b) = (h.start, h.end - 1);
         let mut s = rate.snap_nearest(words[a].start);
         let mut e = rate.snap_nearest(words[b].end);
@@ -929,7 +1118,7 @@ pub fn caption_blocks(words: &[SeqWord], rules: &CaptionRules, rate: FrameRate) 
     }
     // text, frame-snapped times
     let fd = rate.frame_duration();
-    let gap = Tick(fd.0 * rules.gap_frames.max(0));
+    let gap = Tick(fd.0.saturating_mul(rules.gap_frames.clamp(0, 10_000)));
     let mut out: Vec<CaptionBlock> = Vec::new();
     for g in groups {
         let mut text_lines: Vec<String> = vec![String::new()];

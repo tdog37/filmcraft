@@ -60,10 +60,46 @@ impl Word {
 /// disfluency; here the mark is a word like any other, so it is seen, selected and cut as one.
 pub const FILLER_MARK: &str = "[filler]";
 
-/// Lower-case `s` and trim punctuation and symbols from both ends (apostrophes inside a word stay:
-/// `"Don't!"` → `"don't"`).
+/// Combining marks (NFD accents, Indic vowel signs, Hebrew/Arabic marks) that belong to the
+/// letter before them rather than being trailing punctuation.
+pub fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}'
+            | '\u{05bf}'
+            | '\u{05c1}'..='\u{05c2}'
+            | '\u{05c4}'..='\u{05c5}'
+            | '\u{05c7}'
+            | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}'
+            | '\u{0670}'
+            | '\u{0900}'..='\u{0903}'
+            | '\u{093a}'..='\u{094f}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// Lower-case `s` and trim punctuation and symbols from both ends (apostrophes inside a word and
+/// trailing combining marks stay: `"Don't!"` → `"don't"`, `"café"` NFD stays `"café"`).
 pub fn normalize_word(s: &str) -> String {
-    s.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+    let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let s = s.trim_end_matches(|c: char| !c.is_alphanumeric() && !is_combining_mark(c));
+    s.to_lowercase()
+}
+
+/// Sanitize and truncate a speaker name to [`MAX_SPEAKER_NAME_BYTES`] on a UTF-8 boundary,
+/// collapsing embedded newlines so plain-text exports round-trip cleanly.
+pub fn sanitize_speaker_name(name: &str) -> String {
+    let cleaned = if name.contains(['\n', '\r']) { name.split_whitespace().collect::<Vec<_>>().join(" ") } else { name.trim().to_string() };
+    let end = (0..=MAX_SPEAKER_NAME_BYTES.min(cleaned.len())).rev().find(|&e| cleaned.is_char_boundary(e)).unwrap_or(0);
+    cleaned[..end].to_string()
 }
 
 /// A speaker label.
@@ -100,10 +136,7 @@ impl Transcript {
     pub fn speaker_name(&self, word: &Word) -> Option<String> {
         let i = word.speaker? as usize;
         Some(match self.speakers.get(i) {
-            Some(s) => {
-                let end = (0..=MAX_SPEAKER_NAME_BYTES.min(s.name.len())).rev().find(|&e| s.name.is_char_boundary(e)).unwrap_or(0);
-                s.name[..end].to_string()
-            }
+            Some(s) => sanitize_speaker_name(&s.name),
             None => format!("Speaker {}", i + 1),
         })
     }
@@ -113,9 +146,9 @@ impl Transcript {
         self.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
     }
 
-    /// Indices of the words overlapping the media range.
+    /// Indices of the words overlapping the media range (including zero-duration words at `r.start`).
     pub fn words_in(&self, r: TimeRange) -> std::ops::Range<usize> {
-        let a = self.words.partition_point(|w| w.end <= r.start);
+        let a = self.words.partition_point(|w| w.end < r.start || (w.end == r.start && w.start < r.start));
         let b = self.words.partition_point(|w| w.start < r.end());
         a..b.max(a)
     }
@@ -126,11 +159,11 @@ impl Transcript {
     pub fn normalize(&mut self) {
         self.words.retain(|w| !w.text.trim().is_empty());
         for w in &mut self.words {
-            w.text = w.text.trim().to_string();
+            w.text = if w.text.contains(['\n', '\r', '\t']) { w.text.split_whitespace().collect::<Vec<_>>().join(" ") } else { w.text.trim().to_string() };
             if w.end < w.start {
                 w.end = w.start;
             }
-            w.confidence = w.confidence.clamp(0.0, 1.0);
+            w.confidence = if w.confidence.is_finite() { w.confidence.clamp(0.0, 1.0) } else { 1.0 };
         }
         self.words.sort_by_key(|w| (w.start, w.end));
         for i in 1..self.words.len() {
@@ -158,13 +191,14 @@ impl Transcript {
     /// Index of the speaker named `name`, adding the label when there is none (`None` when the
     /// transcript already has [`MAX_SPEAKERS`] labels).
     pub fn speaker_index(&mut self, name: &str) -> Option<u32> {
-        if let Some(i) = self.speakers.iter().position(|s| s.name == name) {
+        let name = sanitize_speaker_name(name);
+        if let Some(i) = self.speakers.iter().position(|s| sanitize_speaker_name(&s.name) == name) {
             return u32::try_from(i).ok();
         }
         if self.speakers.len() >= MAX_SPEAKERS as usize {
             return None;
         }
-        self.speakers.push(Speaker { name: name.to_string() });
+        self.speakers.push(Speaker { name });
         u32::try_from(self.speakers.len() - 1).ok()
     }
 
@@ -367,13 +401,25 @@ fn retime_steps(old: &[Word], tokens: &[&str], before: Option<&Word>, after: Opt
             _ => {
                 // Added words take a spoken length out of the silence, next to the word they were
                 // typed beside (the one before, or the one after at the start of the text), so a
-                // long pause stays a pause.
-                let s = prev.map(|w| w.end).or(next.map(|w| w.start)).unwrap_or(Tick::ZERO);
-                let e = next.map(|w| w.start).unwrap_or(s).max(s);
-                // in i128: the silence can be wider than the tick range
-                let len = (total * i128::from(ADDED_WORD_TICKS_PER_CHAR)).min(i128::from(e.0) - i128::from(s.0));
-                let at = |t: i128| Tick(i64::try_from(t).unwrap_or(i64::MAX));
-                if out.is_empty() && next.is_some() { (at(i128::from(e.0) - len), e) } else { (s, at(i128::from(s.0) + len)) }
+                // long pause stays a pause. At the very start or end of the transcript, use
+                // [0, next.start) or [prev.end, prev.end + want) so added words aren't zero-length.
+                let want = total * i128::from(ADDED_WORD_TICKS_PER_CHAR);
+                let at = |t: i128| Tick(i64::try_from(t.clamp(0, i128::from(i64::MAX))).unwrap_or(i64::MAX));
+                match (prev, next) {
+                    (Some(p), Some(n)) => {
+                        let s = p.end;
+                        let e = n.start.max(s);
+                        let len = want.min(i128::from(e.0) - i128::from(s.0));
+                        if out.is_empty() { (at(i128::from(e.0) - len), e) } else { (s, at(i128::from(s.0) + len)) }
+                    }
+                    (None, Some(n)) => {
+                        let e = n.start.max(Tick::ZERO);
+                        let len = want.min(i128::from(e.0));
+                        (at(i128::from(e.0) - len), e)
+                    }
+                    (Some(p), None) => (p.end, at(i128::from(p.end.0) + want)),
+                    (None, None) => (Tick::ZERO, at(want)),
+                }
             }
         };
         // in i128: words as far apart as times go span more than the tick range; each share lands
@@ -567,5 +613,21 @@ mod tests {
         let out = retime(&[], &["new"], Some(&before), Some(&after));
         assert_eq!(out[0].end, after.start, "typed first: next to the word after it");
         assert!(out[0].start < out[0].end && out[0].start > before.end);
+    }
+
+    #[test]
+    fn combining_marks_and_edge_retime_allocations() {
+        // NFD decomposed accents stay intact when normalizing
+        assert_eq!(normalize_word("cafe\u{0301},"), "cafe\u{0301}");
+        // Leading and trailing additions receive non-zero duration when space exists
+        let mut t = Transcript { words: vec![w("hello", 1_000_000_000, 2_000_000_000)], ..Default::default() };
+        t.replace_words(0..1, "oh hello there");
+        assert_eq!(t.words.len(), 3);
+        assert!(t.words[0].end > t.words[0].start, "leading word gets non-zero duration: {:?}", t.words[0]);
+        assert!(t.words[2].end > t.words[2].start, "trailing word gets non-zero duration: {:?}", t.words[2]);
+        t.check().unwrap();
+        // Zero-duration word at r.start is still found by words_in
+        let zero = Transcript { words: vec![w("x", 10, 10)], ..Default::default() };
+        assert_eq!(zero.words_in(TimeRange::from_bounds(Tick(10), Tick(20))), 0..1);
     }
 }

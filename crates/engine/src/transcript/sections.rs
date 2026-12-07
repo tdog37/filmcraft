@@ -65,6 +65,9 @@ fn span_of(words: &[SeqWord], m: &Marker, in_order: bool) -> Option<(usize, usiz
 
 /// The sections of `markers` over `words`, in the order they start.
 pub fn sections(words: &[SeqWord], markers: &[Marker]) -> Vec<Section> {
+    if words.is_empty() || markers.is_empty() {
+        return Vec::new();
+    }
     let in_order = mids_in_order(words);
     let mut out: Vec<Section> = markers.iter().filter_map(|m| span_of(words, m, in_order).map(|(from, to)| Section { marker: m.clone(), from, to })).collect();
     out.sort_by_key(|s| (s.from, s.marker.start, s.marker.id.0));
@@ -156,9 +159,11 @@ fn mark_section(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "the words are outside the clip"));
             }
             let frame = view.rate.frame_duration().0.max(1);
+            let max_frames = view.rate.frame_at(Tick((view.end.0 - a.0).max(0))).max(1);
+            let dur_frames = (((b - a).0 + frame - 1) / frame).clamp(1, max_frames);
             add["target"] = json!("source");
             add["time"] = json!(a.0);
-            add["durationFrames"] = json!(((b - a).0 + frame - 1) / frame);
+            add["durationFrames"] = json!(dur_frames);
             (a, b)
         }
     };

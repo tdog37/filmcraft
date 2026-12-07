@@ -662,3 +662,47 @@ fn sentence_starts_read_with_a_capital_and_other_words_as_they_are() {
     capitalise_sentence_starts(&mut w);
     assert_eq!(texts(&w), ["One", "Two"]);
 }
+
+#[test]
+fn dual_iso_tracks_muted_solo_and_filler_heuristics() {
+    let mut q = seq();
+    // Dual-ISO interview: Host on A1 (item 10), Guest on A2 (item 11) overlapping in time
+    let mut c1 = clip(100, 0.0, 2.0, 0.0);
+    c1.item = ItemId(10);
+    let mut c2 = clip(101, 0.5, 2.0, 0.0);
+    c2.item = ItemId(11);
+    q.audio_tracks[0].items.push(c1);
+    q.audio_tracks[1].items.push(c2);
+
+    let mut ts = Transcripts::new();
+    let mut host = Transcript { language: "en".into(), ..Default::default() };
+    host.words.push(filmcraft_project::Word::new("Host", Tick::from_seconds_f64(0.1), Tick::from_seconds_f64(0.4)));
+    let mut guest = Transcript { language: "en".into(), ..Default::default() };
+    guest.words.push(filmcraft_project::Word::new("Guest", Tick::from_seconds_f64(0.1), Tick::from_seconds_f64(0.4)));
+    ts.insert(ItemId(10), Arc::new(host));
+    ts.insert(ItemId(11), Arc::new(guest));
+
+    assert_eq!(texts(&sequence_words(&q, &ts)), ["Host", "Guest"]);
+    // Muting A2 hides Guest; soloing A2 hides Host
+    q.audio_tracks[1].muted = true;
+    assert_eq!(texts(&sequence_words(&q, &ts)), ["Host"]);
+    q.audio_tracks[1].muted = false;
+    q.audio_tracks[1].solo = true;
+    assert_eq!(texts(&sequence_words(&q, &ts)), ["Guest"]);
+
+    // Filler false-positive regressions
+    let defaults: Vec<String> = DEFAULT_FILLERS.iter().map(|x| x.to_string()).collect();
+    assert_eq!(find_fillers(&said("That is what it was like."), &defaults), vec![]);
+    assert_eq!(find_fillers(&said("You know what I mean."), &defaults), vec![]);
+    assert_eq!(find_fillers(&said("So what? So did I. So am I."), &defaults), vec![]);
+    assert_eq!(find_fillers(&said("Thank you. Know your limits."), &defaults), vec![]);
+    // Non-English default fillers skip English-only heuristics
+    assert_eq!(find_fillers_for_language(&said("So, like, um"), &defaults, "es"), vec![2..3]);
+
+    // Adjacent fillers coalesce into a single range without leaving a 1-frame blip
+    let adj = said("Hello, um like, world");
+    let hits = find_fillers(&adj, &defaults);
+    assert_eq!(hits, vec![1..2, 2..3]);
+    let ranges = filler_ranges(&adj, &hits, FrameRate::FPS_24);
+    assert_eq!(ranges.len(), 1);
+}

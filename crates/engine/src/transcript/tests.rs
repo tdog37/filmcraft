@@ -1280,3 +1280,30 @@ fn sentence_starts_read_with_a_capital_and_the_clip_keeps_its_words() {
     assert_eq!(own(&s), ["Hello", "um", "world.", "second", "voice", "here."]);
     s.project.transcripts[&item].check().unwrap();
 }
+
+#[test]
+fn ripple_markers_rename_merge_and_wrapped_txt_import() {
+    let (mut s, item) = session();
+    // Ripple sequence markers follows transcript.extract when enabled
+    s.state.ripple_sequence_markers = true;
+    let m_time = Tick::from_seconds_f64(2.5);
+    s.execute("markers.add", json!({"time": m_time.0, "name": "Beat"})).unwrap();
+    let r = s.execute("transcript.extract", json!({"from": 0, "to": 1})).unwrap();
+    let cut = r["end"].as_i64().unwrap() - r["start"].as_i64().unwrap();
+    let after = s.active_sequence().unwrap().markers.iter().find(|m| m.name == "Beat").unwrap().start;
+    assert_eq!(after.0, m_time.0 - cut);
+    s.execute("edit.undo", json!({})).unwrap();
+
+    // Renaming Speaker 2 to Speaker 1 merges duplicate speakers cleanly
+    s.execute("transcript.renameSpeaker", json!({"speaker": "Speaker 2", "name": "Speaker 1"})).unwrap();
+    let tr = &s.project.transcripts[&item];
+    assert_eq!(tr.speakers.len(), 1);
+    assert!(tr.words.iter().all(|w| w.speaker == Some(0)));
+    tr.check().unwrap();
+
+    // Wrapped speaker-less lines in .txt import do not get eaten as speaker labels
+    let path = temp("wrapped.txt");
+    std::fs::write(&path, "Hello um\nworld. Second\nspeaker here.\n").unwrap();
+    s.execute("transcript.mergeText", json!({"path": path, "item": item.0})).unwrap();
+    assert_eq!(texts(&inspect(&mut s)), ["Hello", "um", "world.", "Second", "speaker", "here."]);
+}

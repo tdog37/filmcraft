@@ -44,10 +44,10 @@ pub fn speech_available() -> bool {
     filmcraft_speech::available()
 }
 
-/// The words of the active sequence's transcript.
+/// The words of the active sequence's transcript (resolving subclips and nested sequences).
 pub fn sequence_words(s: &Session) -> Vec<SeqWord> {
     match s.active_sequence() {
-        Some(q) => tx::sequence_words(q, &s.project.transcripts),
+        Some(q) => tx::sequence_words_in_project(&s.project, q),
         None => Vec::new(),
     }
 }
@@ -116,8 +116,8 @@ fn view_rate(s: &Session, p: &Value) -> filmcraft_time::FrameRate {
 }
 
 fn has_transcript(s: &Session) -> std::result::Result<(), String> {
-    has_seq(s)?;
-    if sequence_words(s).is_empty() { Err("the sequence has no transcript (Transcribe first)".into()) } else { Ok(()) }
+    let q = s.active_sequence().ok_or_else(|| "no active sequence".to_string())?;
+    if tx::has_sequence_words(&s.project, q) { Ok(()) } else { Err("the sequence has no transcript (Transcribe first)".into()) }
 }
 
 fn has_transcripts(s: &Session) -> std::result::Result<(), String> {
@@ -152,22 +152,44 @@ fn ids_p(p: &Value, k: &str) -> Option<Vec<ItemId>> {
     p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(ItemId).collect())
 }
 
-/// Items to transcribe: `items` / `item`, else the Project panel selection, else the media of the
-/// active sequence's enabled audio clips. Subclips resolve to their media; duplicates are removed.
+/// Collect enabled audio clip item ids from `seq`, descending into nested sequences.
+fn sequence_audio_items(project: &Project, seq: &filmcraft_project::Sequence, depth: usize, out: &mut Vec<ItemId>) {
+    if depth > 8 {
+        return;
+    }
+    for track in &seq.audio_tracks {
+        for it in &track.items {
+            if !it.enabled {
+                continue;
+            }
+            if let Some(nested) = project.sequence(it.item) {
+                sequence_audio_items(project, nested, depth + 1, out);
+            } else {
+                out.push(it.item);
+            }
+        }
+    }
+}
+
+/// Items to transcribe: `items` / `item`, else if `sequence: true` the active sequence's enabled
+/// audio clips directly, else the Project panel selection, else the active sequence's enabled audio
+/// clips. Subclips resolve to their media; duplicates are removed.
 fn targets(s: &Session, p: &Value) -> Vec<ItemId> {
+    let sequence_only = bool_p(p, "sequence").unwrap_or(false);
     let mut raw = ids_p(p, "items").or_else(|| u64_p(p, "item").map(|i| vec![ItemId(i)])).unwrap_or_default();
-    if raw.is_empty() {
+    if raw.is_empty() && !sequence_only {
         raw = s.state.project_selection.clone();
     }
     if raw.is_empty()
         && let Some(q) = s.active_sequence()
     {
-        raw = q.audio_tracks.iter().flat_map(|t| t.items.iter()).filter(|it| it.enabled).map(|it| it.item).collect();
+        sequence_audio_items(&s.project, q, 0, &mut raw);
     }
+    let mut seen: HashSet<ItemId> = HashSet::new();
     let mut out = Vec::new();
     for i in raw {
         if let Some(m) = media_item(s, i)
-            && !out.contains(&m)
+            && seen.insert(m)
         {
             out.push(m);
         }
@@ -256,7 +278,9 @@ fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>
     }
     let sr = filmcraft_speech::SAMPLE_RATE;
     let rate = i64::from(sr);
-    let len = dur.to_units_floor(rate).max(0);
+    let live_dur = src.info().duration;
+    let effective_dur = if live_dur > Tick::ZERO { live_dur } else { dur };
+    let len = effective_dur.to_units_floor(rate).max(0);
     if len > MAX_TRANSCRIBE_SECONDS.saturating_mul(rate) {
         return Err(format!("{name}: longer than {} hours, too long to transcribe in one go", MAX_TRANSCRIBE_SECONDS / 3600));
     }
@@ -274,8 +298,15 @@ fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>
             break;
         }
         let buf = src.audio(start, frames, sr).map_err(|e| format!("{name}: cannot read its audio: {e}"))?;
-        out.extend(filmcraft_speech::downmix(&buf.channels));
-        start = start.saturating_add(chunk);
+        let mut mixed = filmcraft_speech::downmix(&buf.channels);
+        // Keep exact sample alignment with `start`: pad short reads with silence instead of drifting all later timestamps.
+        if mixed.len() < frames {
+            mixed.resize(frames, 0.0);
+        } else if mixed.len() > frames {
+            mixed.truncate(frames);
+        }
+        out.extend(mixed);
+        start = start.saturating_add(frames as i64);
     }
     Ok(Some(out))
 }
@@ -323,6 +354,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     if items.is_empty() {
         return Err(bad("transcript.generate", "nothing to transcribe (pass `items`, select clips, or open a sequence with audio)"));
     }
+    let explicit_align = matches!(p.get("align"), Some(Value::String(d)) if !d.is_empty());
     let aligner = aligner_dir(p)?.map(|d| filmcraft_speech::align::load_cached(&d)).transpose().map_err(speech_err)?;
     let t = transcriber(s, p)?;
     // Settings ▸ Media Analysis & Transcription: language (or auto-detect) and speaker labelling
@@ -356,13 +388,17 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut tr = t.transcribe(&audio, &opts, &mut |_, _| true).map_err(speech_err)?;
         tr.normalize();
-        // re-time the recogniser's words; the ones it cannot place keep their times, which the
-        // recogniser has already tightened to the voicing (`vad::tighten_words`), so the aligner's
-        // times are final for the words it places
-        aligned.push(aligner.as_ref().map(|a| {
+        // Re-time the recogniser's words with the forced aligner, skipping incompatible non-English
+        // transcripts unless the caller explicitly passed a custom aligner folder.
+        aligned.push(aligner.as_ref().and_then(|a| {
+            let non_english = !tr.language.is_empty() && !tr.language.eq_ignore_ascii_case("en");
+            if !explicit_align && non_english && a.dictionary_hit_rate(&tr.words) < 0.25 {
+                log::warn!("transcript.generate: skipping forced aligner for non-English clip ({})", tr.language);
+                return None;
+            }
             let r = a.align(&audio, &mut tr.words);
             tr.normalize();
-            json!({"placed": r.placed, "kept": r.kept, "unknown": r.unknown})
+            Some(json!({"placed": r.placed, "kept": r.kept, "unknown": r.unknown, "pieces": r.pieces, "failedPieces": r.failed_pieces}))
         }));
         done.push((item, tr));
     }
@@ -391,6 +427,54 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({"items": report, "skipped": skipped, "errors": unreadable}))
+}
+
+/// `transcript.align`: re-time existing clip transcripts against their audio with the forced
+/// aligner without re-running speech recognition.
+fn align_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "transcript.align";
+    let dir = match aligner_dir(p)? {
+        Some(d) => d,
+        None => models_dir().map(|d| d.join("aligner")).ok_or_else(|| bad(cmd, "no aligner model folder configured"))?,
+    };
+    let aligner = filmcraft_speech::align::load_cached(&dir).map_err(speech_err)?;
+    let items: Vec<ItemId> = targets(s, p).into_iter().filter(|i| s.project.transcripts.contains_key(i)).collect();
+    if items.is_empty() {
+        return Err(bad(cmd, "no transcribed clips to align"));
+    }
+    let mut updated: Vec<(ItemId, Transcript, Value)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for item in items {
+        let Some(existing) = s.project.transcripts.get(&item).cloned() else { continue };
+        let audio = match item_audio(s, item) {
+            Ok(Some(a)) => a,
+            Ok(None) => continue,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        let mut tr = (*existing).clone();
+        tr.normalize();
+        let r = aligner.align(&audio, &mut tr.words);
+        tr.normalize();
+        let stats = json!({"item": item.0, "placed": r.placed, "kept": r.kept, "unknown": r.unknown, "pieces": r.pieces, "failedPieces": r.failed_pieces});
+        updated.push((item, tr, stats));
+    }
+    if updated.is_empty() {
+        if let Some(e) = errors.first() {
+            return Err(EngineError::Other(e.clone()));
+        }
+        return Err(EngineError::Other("none of the clips has audio to align".into()));
+    }
+    let report: Vec<Value> = updated.iter().map(|(_, _, st)| st.clone()).collect();
+    s.edit("Align Transcript", move |pr, _| {
+        for (item, tr, _) in updated {
+            pr.transcripts.insert(item, Arc::new(tr));
+        }
+        Ok(())
+    })?;
+    Ok(json!({"items": report, "errors": errors}))
 }
 
 /// Enabled audio placements, including media inside nested sequences, without recursive walks.
@@ -464,7 +548,7 @@ fn word_json(i: usize, w: &SeqWord) -> Value {
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let words = view_words(s, p, "transcript.inspect")?;
-    let gap = Tick::from_seconds_f64(f64_p(p, "paragraphGapSeconds").unwrap_or(1.5));
+    let gap = Tick::from_seconds_f64(f64_p(p, "paragraphGapSeconds").filter(|x| x.is_finite()).unwrap_or(1.5).max(0.0));
     let paras: Vec<Value> = tx::paragraphs(&words, gap)
         .into_iter()
         .map(|r| {
@@ -473,12 +557,13 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let speakers: Vec<String> = {
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut v: Vec<String> = Vec::new();
         for w in &words {
-            if let Some(n) = &w.speaker
-                && !v.contains(n)
+            if let Some(n) = w.speaker.as_deref()
+                && seen.insert(n)
             {
-                v.push(n.clone());
+                v.push(n.to_string());
             }
         }
         v
@@ -516,8 +601,8 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
 /// Timeline range of the words `from..=to` (frame-snapped outward).
 fn range_p(s: &Session, p: &Value, cmd: &str) -> Result<TimeRange> {
     let words = sequence_words(s);
-    let from = u64_p(p, "from").ok_or_else(|| bad(cmd, "`from` (word index) is required"))? as usize;
-    let to = u64_p(p, "to").map(|n| n as usize).unwrap_or(from);
+    let from = index_p(p, "from", cmd)?.ok_or_else(|| bad(cmd, "`from` (word index) is required"))?;
+    let to = index_p(p, "to", cmd)?.unwrap_or(from);
     tx::word_range(&words, from, to, s.sequence_rate()).ok_or_else(|| bad(cmd, format!("word index out of range (the transcript has {} words)", words.len())))
 }
 
@@ -548,6 +633,9 @@ fn extract_or_lift(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
         let cut = crate::commands::cut_range(q, &tg, r, ctx, st.copy_paste_sequence_markers);
         if extract {
             edit::extract(q, &tg, r, ctx);
+            if st.ripple_sequence_markers {
+                crate::sequence_tools::ripple_markers(&mut q.markers, r.end(), -r.duration);
+            }
         } else {
             edit::lift(q, &tg, r, ctx);
         }
@@ -599,8 +687,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         Some(0) if words.is_empty() => s.playhead(),
         Some(i) => before_word(&words, i, s.sequence_rate()).ok_or_else(|| bad(cmd, "word index out of range"))?,
     };
+    let prev_playhead = s.playhead();
     s.set_playhead(at);
-    crate::commands::paste(s, insert)?;
+    if let Err(e) = crate::commands::paste(s, insert) {
+        s.set_playhead(prev_playhead);
+        return Err(e);
+    }
     Ok(json!({"start": at.0, "end": s.playhead().0}))
 }
 
@@ -647,6 +739,22 @@ fn move_words(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         dest
     };
+    // Verify every audio track carrying the moved words is targeted and unlocked so sync-locked
+    // extract never destroys untargeted audio behind the user's back.
+    if let Some(q) = s.active_sequence() {
+        let tg = s.targeting().targeted;
+        let needed: BTreeSet<usize> = words[from..=to].iter().map(|w| w.track).collect();
+        for ti in needed {
+            if let Some(track) = q.audio_tracks.get(ti) {
+                if track.locked {
+                    return Err(EngineError::Other(format!("audio track {} is locked: unlock it to move text", track.name)));
+                }
+                if !tg.contains(&track.id) {
+                    return Err(EngineError::Other(format!("audio track {} is not targeted: target it to move text", track.name)));
+                }
+            }
+        }
+    }
     let n = to - from;
     let (new_from, new_to) = if at > to { (at - n - 1, at - 1) } else { (at, at + n) };
     let kept = (s.state.clipboard.clone(), s.state.clipboard_markers.clone(), s.state.clipboard_transitions.clone(), s.state.caption_clipboard.clone());
@@ -658,47 +766,84 @@ fn move_words(s: &mut Session, p: &Value) -> Result<Value> {
         s.set_playhead(dest);
         crate::commands::paste(s, true)?;
         let end = s.playhead();
-        // the moved words, selected where they landed (In and Out on them)
+        // Recompute landed word indices from [dest, end) so shared-frame words stay accurate.
         let words = sequence_words(s);
-        if new_to < words.len() {
-            select(s, &json!({"from": new_from, "to": new_to}))?;
+        let in_landed: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                let mid = Tick(w.start.0 + (w.end.0 - w.start.0) / 2);
+                mid >= dest && mid < end
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let (sel_from, sel_to) = match (in_landed.first(), in_landed.last()) {
+            (Some(&a), Some(&b)) => (a, b),
+            _ => (new_from, new_to),
+        };
+        if sel_to < words.len() {
+            select(s, &json!({"from": sel_from, "to": sel_to}))?;
         }
-        Ok(json!({"from": new_from, "to": new_to, "start": dest.0, "end": end.0}))
+        Ok(json!({"from": sel_from, "to": sel_to, "start": dest.0, "end": end.0}))
     });
     (s.state.clipboard, s.state.clipboard_markers, s.state.clipboard_transitions, s.state.caption_clipboard) = kept;
     out
 }
 
 fn rename_speaker(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = str_p(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad("transcript.renameSpeaker", "`name` is required"))?.to_string();
-    // `item`: that clip's transcript only. One that names no transcript is refused: read as
-    // absent, the rename would go to every transcript.
-    let item = match item_p(p, "transcript.renameSpeaker")? {
-        Some(i) => Some(
-            media_item(s, i).filter(|m| s.project.transcripts.contains_key(m)).ok_or_else(|| bad("transcript.renameSpeaker", "the item has no transcript"))?,
-        ),
-        None => None,
-    };
-    // `speaker`: the current name (every transcript), or an index (needs `item`)
+    let cmd = "transcript.renameSpeaker";
+    let raw_name = str_p(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, "`name` is required"))?;
+    let name = filmcraft_project::transcript::sanitize_speaker_name(raw_name);
+    if name.is_empty() {
+        return Err(bad(cmd, "`name` is required"));
+    }
+    let item = item_p(p, cmd)?;
+    // `speaker`: the current name, or an index (needs `item`)
     let (old_name, index) = match p.get("speaker") {
-        Some(Value::String(n)) => (Some(n.clone()), None),
+        Some(Value::String(n)) => (Some(filmcraft_project::transcript::sanitize_speaker_name(n)), None),
         Some(v) if v.is_u64() => (None, v.as_u64().map(|n| n as usize)),
-        _ => return Err(bad("transcript.renameSpeaker", "`speaker` (name, or index with `item`) is required")),
+        _ => return Err(bad(cmd, "`speaker` (name, or index with `item`) is required")),
     };
     if index.is_some() && item.is_none() {
-        return Err(bad("transcript.renameSpeaker", "a speaker index needs `item`"));
+        return Err(bad(cmd, "a speaker index needs `item`"));
     }
+    let scope =
+        if bool_p(p, "all").unwrap_or(false) && item.is_none() { s.project.transcripts.keys().copied().collect() } else { edits::speaker_items(s, p, cmd)? };
     let mut n = 0;
     let mut next = s.project.transcripts.clone();
-    for (i, t) in next.iter_mut() {
-        if item.is_some_and(|x| x != *i) {
+    for id in scope {
+        let Some(t) = next.get_mut(&id) else { continue };
+        let tt = Arc::make_mut(t);
+        let matches: Vec<usize> = tt
+            .speakers
+            .iter()
+            .enumerate()
+            .filter(|&(k, sp)| old_name.as_ref().is_some_and(|o| *o == filmcraft_project::transcript::sanitize_speaker_name(&sp.name)) || index == Some(k))
+            .map(|(k, _)| k)
+            .collect();
+        if matches.is_empty() {
             continue;
         }
-        let tt = Arc::make_mut(t);
-        for (k, sp) in tt.speakers.iter_mut().enumerate() {
-            if old_name.as_ref().is_some_and(|o| *o == sp.name) || index == Some(k) {
-                sp.name = name.clone();
-                n += 1;
+        // Merge into an existing speaker of the target name instead of leaving duplicate labels.
+        let mut target_idx = tt.speakers.iter().position(|sp| filmcraft_project::transcript::sanitize_speaker_name(&sp.name) == name);
+        for k in matches.into_iter().rev() {
+            match target_idx {
+                Some(dst) if dst != k => {
+                    tt.remove_speaker(k as u32, Some(dst as u32));
+                    if k < dst {
+                        target_idx = Some(dst - 1);
+                    }
+                    n += 1;
+                }
+                Some(_) => {
+                    tt.speakers[k].name = name.clone();
+                    n += 1;
+                }
+                None => {
+                    tt.speakers[k].name = name.clone();
+                    target_idx = Some(k);
+                    n += 1;
+                }
             }
         }
     }
@@ -714,14 +859,28 @@ fn rename_speaker(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Remove `ranges` from the timeline: `mode` `"extract"` (the default) closes the gaps, `"lift"`
 /// leaves them.
-fn remove_ranges(s: &mut Session, cmd: &str, label: &str, p: &Value, ranges: Vec<TimeRange>) -> Result<Value> {
+fn remove_ranges(s: &mut Session, cmd: &str, label: &str, p: &Value, ranges: Vec<TimeRange>, removed: usize) -> Result<Value> {
     let lift = second_mode_p(p, cmd, "extract", "lift")?;
-    let n = ranges.len();
-    if n == 0 {
+    if ranges.is_empty() {
         return Ok(json!({"removed": 0, "ticks": 0}));
     }
-    let total = s.edit_sequence(label, |q, ctx, _| Ok(if lift { tx::lift_ranges(q, ranges, ctx) } else { tx::ripple_delete_ranges(q, ranges, ctx) }))?;
-    Ok(json!({"removed": n, "ticks": total.0, "seconds": total.0 as f64 / TICKS_PER_SECOND as f64}))
+    let total = s.edit_sequence(label, |q, ctx, st| {
+        if lift {
+            Ok(tx::lift_ranges(q, ranges, ctx))
+        } else {
+            let merged = tx::merge_ranges(ranges);
+            let total = tx::ripple_delete_ranges(q, merged.clone(), ctx);
+            if st.ripple_sequence_markers {
+                for r in merged.iter().rev() {
+                    if r.duration > Tick::ZERO {
+                        crate::sequence_tools::ripple_markers(&mut q.markers, r.end(), -r.duration);
+                    }
+                }
+            }
+            Ok(total)
+        }
+    })?;
+    Ok(json!({"removed": removed, "ticks": total.0, "seconds": total.0 as f64 / TICKS_PER_SECOND as f64}))
 }
 
 /// Word indices from the array `k`: `None` when the key is absent or null (every one), an empty
@@ -748,27 +907,29 @@ pub(crate) fn min_pause_p(p: &Value) -> Tick {
 
 fn remove_pauses(s: &mut Session, p: &Value) -> Result<Value> {
     let words = sequence_words(s);
-    let keep = Tick::from_seconds_f64(f64_p(p, "keepSeconds").unwrap_or(0.15).max(0.0));
+    let keep = Tick::from_seconds_f64(f64_p(p, "keepSeconds").filter(|x| x.is_finite()).unwrap_or(0.15).max(0.0));
     // `after`: only the pauses that follow these words (one result of a review, or a few)
-    let only = indices_p(p, "after", "transcript.removePauses")?;
-    let ranges = tx::pause_ranges(&words, min_pause_p(p), keep, s.sequence_rate())
+    let only: Option<HashSet<usize>> = indices_p(p, "after", "transcript.removePauses")?.map(|v| v.into_iter().collect());
+    let ranges: Vec<TimeRange> = tx::pause_ranges(&words, min_pause_p(p), keep, s.sequence_rate())
         .into_iter()
         .filter(|(i, _)| only.as_ref().is_none_or(|o| o.contains(i)))
         .map(|(_, r)| r)
         .collect();
-    remove_ranges(s, "transcript.removePauses", "Remove Pauses", p, ranges)
+    let count = ranges.len();
+    remove_ranges(s, "transcript.removePauses", "Remove Pauses", p, ranges, count)
 }
 
 fn remove_fillers(s: &mut Session, p: &Value) -> Result<Value> {
     let words = sequence_words(s);
     // `at`: only the filler words that start at these words
-    let only = indices_p(p, "at", "transcript.removeFillers")?;
-    let hits: Vec<_> = tx::find_fillers(&words, &fillers_p(p, "transcript.removeFillers")?)
+    let only: Option<HashSet<usize>> = indices_p(p, "at", "transcript.removeFillers")?.map(|v| v.into_iter().collect());
+    let lang = words.first().and_then(|w| s.project.transcripts.get(&w.item)).map_or("en", |t| t.language.as_str());
+    let hits: Vec<_> = tx::find_fillers_for_language(&words, &fillers_p(p, "transcript.removeFillers")?, lang)
         .into_iter()
         .filter(|h| only.as_ref().is_none_or(|o| o.contains(&h.start)))
         .collect();
     let ranges = tx::filler_ranges(&words, &hits, s.sequence_rate());
-    remove_ranges(s, "transcript.removeFillers", "Remove Filler Words", p, ranges)
+    remove_ranges(s, "transcript.removeFillers", "Remove Filler Words", p, ranges, hits.len())
 }
 
 /// Remove every search result (or only those starting at the words `at`) from the timeline.
@@ -776,21 +937,23 @@ fn remove_matches(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "transcript.removeMatches";
     let q = str_p(p, "query").filter(|q| !q.trim().is_empty()).ok_or_else(|| bad(cmd, "`query` is required"))?;
     let words = sequence_words(s);
-    let only = indices_p(p, "at", cmd)?;
+    let only: Option<HashSet<usize>> = indices_p(p, "at", cmd)?.map(|v| v.into_iter().collect());
     let hits: Vec<_> = tx::search_with(&words, q, search_options(p)).into_iter().filter(|h| only.as_ref().is_none_or(|o| o.contains(&h.start))).collect();
     let ranges = tx::filler_ranges(&words, &hits, s.sequence_rate());
-    remove_ranges(s, cmd, "Remove Search Results", p, ranges)
+    remove_ranges(s, cmd, "Remove Search Results", p, ranges, hits.len())
 }
 
 fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
     let words = sequence_words(s);
     let d = CaptionRules::default();
+    let min_dur = f64_p(p, "minSeconds").filter(|x| x.is_finite()).map(|x| Tick::from_seconds_f64(x.max(0.0))).unwrap_or(d.min_duration);
+    let max_dur = f64_p(p, "maxSeconds").filter(|x| x.is_finite()).map(|x| Tick::from_seconds_f64(x.max(0.0))).unwrap_or(d.max_duration);
     let rules = CaptionRules {
         max_chars: u64_p(p, "maxChars").map(|n| n as usize).unwrap_or(d.max_chars),
         lines: u64_p(p, "lines").map(|n| n as usize).unwrap_or(d.lines),
-        min_duration: f64_p(p, "minSeconds").map(Tick::from_seconds_f64).unwrap_or(d.min_duration),
-        max_duration: f64_p(p, "maxSeconds").map(Tick::from_seconds_f64).unwrap_or(d.max_duration),
-        gap_frames: p.get("gapFrames").and_then(Value::as_i64).unwrap_or(d.gap_frames),
+        min_duration: min_dur,
+        max_duration: max_dur.max(min_dur),
+        gap_frames: p.get("gapFrames").and_then(Value::as_i64).unwrap_or(d.gap_frames).clamp(0, 10_000),
         break_pause: d.break_pause,
     };
     // a filler mark is not something anyone reads
@@ -859,9 +1022,18 @@ fn base_commands() -> Vec<CommandSpec> {
             "transcript.generate",
             "Transcribe…",
             &["Sequence", "Transcript"],
-            r#"{"items":[id]?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?,"align":bool|"folder"?}"#,
+            r#"{"items":[id]?,"sequence":bool?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?,"align":bool|"folder"?}"#,
             can_transcribe,
             generate,
+            true,
+        ),
+        spec(
+            "transcript.align",
+            "Re-time Transcript Words",
+            &["Sequence", "Transcript"],
+            r#"{"items":[id]?,"item":id?,"sequence":bool?,"align":"folder"?}"#,
+            has_transcripts,
+            align_cmd,
             true,
         ),
         spec(

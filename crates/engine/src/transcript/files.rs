@@ -16,6 +16,7 @@
 //! A text file corrected by hand goes back in with `transcript.mergeText`: the words keep their
 //! times and only what was changed is re-timed ([`filmcraft_project::transcript::try_retime`]).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -38,10 +39,6 @@ const DISFLUENCY: &str = "disfluency";
 fn seconds(t: Tick) -> f64 {
     // milliseconds are as fine as the format's own files are written
     (t.0 as f64 / TICKS_PER_SECOND as f64 * 1000.0).round() / 1000.0
-}
-
-fn ends_sentence(text: &str) -> bool {
-    text.trim_end_matches(['"', '\'', ')', ']', '”', '’']).ends_with(['.', '?', '!', '…'])
 }
 
 /// A stable id for speaker `n` in the `json` layout (its files name speakers by UUID).
@@ -84,10 +81,16 @@ fn paras(words: &[SeqWord], gap: Tick) -> Vec<Para<'_>> {
 /// `speakers`: the labels to list first, in their order (a clip's own, so that one nobody speaks
 /// as yet is kept); the speakers of the words follow.
 fn to_json(words: &[SeqWord], gap: Tick, language: &str, speakers: &[String]) -> Value {
-    let mut names: Vec<&str> = speakers.iter().map(String::as_str).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut names: Vec<&str> = Vec::new();
+    for s in speakers {
+        if seen.insert(s.as_str()) {
+            names.push(s.as_str());
+        }
+    }
     for w in words {
         if let Some(n) = w.speaker.as_deref()
-            && !names.contains(&n)
+            && seen.insert(n)
         {
             names.push(n);
         }
@@ -107,7 +110,7 @@ fn to_json(words: &[SeqWord], gap: Tick, language: &str, speakers: &[String]) ->
                     json!({
                         "confidence": w.confidence,
                         "duration": seconds(w.end - w.start),
-                        "eos": ends_sentence(&w.text),
+                        "eos": tx::ends_sentence(&w.text),
                         "start": seconds(w.start),
                         "tags": if filler { vec![DISFLUENCY] } else { Vec::new() },
                         "text": if filler { "" } else { w.text.as_str() },
@@ -165,7 +168,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if words.is_empty() {
         return Err(EngineError::Other("there is no transcript to export".into()));
     }
-    let gap = Tick::from_seconds_f64(f64_p(p, "paragraphGapSeconds").unwrap_or(1.5));
+    let gap = Tick::from_seconds_f64(f64_p(p, "paragraphGapSeconds").filter(|x| x.is_finite()).unwrap_or(1.5).max(0.0));
     let source = s.project.transcripts.get(&words[0].item);
     let language = source.map(|t| t.language.clone()).unwrap_or_default();
     let rate = view_rate(s, p);
@@ -203,25 +206,28 @@ fn num(v: &Value, k: &str) -> Option<f64> {
 fn from_json(v: &Value, gap: Tick) -> std::result::Result<Transcript, String> {
     let segments = v.get("segments").and_then(Value::as_array).ok_or("no `segments`")?;
     let mut t = Transcript { language: lang(v.get("language").and_then(Value::as_str).unwrap_or("")), ..Default::default() };
-    let mut ids: Vec<String> = Vec::new();
+    let mut ids: Vec<Option<String>> = Vec::new();
     for k in v.get("speakers").and_then(Value::as_array).into_iter().flatten() {
-        let id = k.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-        let name = k.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
-        t.speakers.push(Speaker { name: name.map(str::to_string).unwrap_or_else(|| format!("Speaker {}", ids.len() + 1)) });
+        let id = k.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let name = k.get("name").and_then(Value::as_str).map(filmcraft_project::transcript::sanitize_speaker_name).filter(|n| !n.is_empty());
+        t.speakers.push(Speaker { name: name.unwrap_or_else(|| format!("Speaker {}", ids.len() + 1)) });
         ids.push(id);
     }
     if t.speakers.len() > filmcraft_project::transcript::MAX_SPEAKERS as usize {
         return Err("too many speakers".into());
     }
+    // Collect (segment_index, word) so out-of-order segments get sorted before para flags are set.
+    let mut tagged_words: Vec<(usize, Word)> = Vec::new();
     for (si, seg) in segments.iter().enumerate() {
-        let speaker = seg.get("speaker").and_then(Value::as_str).and_then(|id| ids.iter().position(|x| x == id)).and_then(|i| u32::try_from(i).ok());
-        let mut first = true;
-        // a segment without a list of words is not one this layout writes: read as none, the
-        // import would drop its words and still succeed
+        let speaker = seg
+            .get("speaker")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| ids.iter().position(|x| x.as_deref() == Some(id)))
+            .and_then(|i| u32::try_from(i).ok());
         let list = seg.get("words").and_then(Value::as_array).ok_or_else(|| format!("segment {si}: `words` is not a list"))?;
         for w in list {
             let text = w.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            // a word without text is a filler the recogniser heard and did not write
             let tagged = w.get("tags").and_then(Value::as_array).is_some_and(|tags| tags.iter().any(|x| x.as_str() == Some(DISFLUENCY)));
             let text = match (text.is_empty(), tagged) {
                 (false, _) => text,
@@ -234,14 +240,22 @@ fn from_json(v: &Value, gap: Tick) -> std::result::Result<Transcript, String> {
                 return Err(format!("segment {si}: a word's time is out of range"));
             }
             let (a, b) = (Tick::from_seconds_f64(start), Tick::from_seconds_f64(start + duration));
-            let para = match (first, t.words.last()) {
-                (true, Some(_)) => Some(true),
-                (false, Some(prev)) if a - prev.end >= gap => Some(false),
-                _ => None,
-            };
-            first = false;
-            t.words.push(Word { text: text.to_string(), start: a, end: b, speaker, confidence: num(w, "confidence").unwrap_or(1.0) as f32, para });
+            tagged_words
+                .push((si, Word { text: text.to_string(), start: a, end: b, speaker, confidence: num(w, "confidence").unwrap_or(1.0) as f32, para: None }));
         }
+    }
+    tagged_words.sort_by_key(|(_, w)| (w.start, w.end));
+    let mut prev_seg: Option<usize> = None;
+    let mut prev_end: Option<Tick> = None;
+    for (si, mut w) in tagged_words {
+        w.para = match (prev_seg, prev_end) {
+            (Some(ps), _) if ps != si => Some(true),
+            (Some(_), Some(pe)) if w.start - pe >= gap => Some(false),
+            _ => None,
+        };
+        prev_seg = Some(si);
+        prev_end = Some(w.end);
+        t.words.push(w);
     }
     Ok(t)
 }
@@ -270,11 +284,16 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let text = read_text(s, &path)?;
     let v: Value = serde_json::from_str(&text)
         .map_err(|_| EngineError::Other(format!("{path}: not a transcript file (JSON); a corrected text file goes in with transcript.mergeText")))?;
-    let gap = Tick::from_seconds_f64(f64_p(p, "paragraphGapSeconds").unwrap_or(1.5));
+    let gap = Tick::from_seconds_f64(f64_p(p, "paragraphGapSeconds").filter(|x| x.is_finite()).unwrap_or(1.5).max(0.0));
     let mut t = if v.get("segments").is_some() {
         from_json(&v, gap).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else if v.get("words").is_some() {
-        serde_json::from_value::<Transcript>(v).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+        let native = serde_json::from_value::<Transcript>(v).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        let max_tick = Tick::from_seconds_f64(1.0e7);
+        if native.words.iter().any(|w| w.start < Tick::ZERO || w.end < Tick::ZERO || w.start > max_tick || w.end > max_tick) {
+            return Err(EngineError::Other(format!("{path}: a word's time is out of range")));
+        }
+        native
     } else {
         return Err(EngineError::Other(format!("{path}: no `segments` or `words` in it, so not a transcript")));
     };
@@ -300,31 +319,46 @@ fn is_timecode_range(line: &str) -> bool {
     line.split_once(" - ").is_some_and(|(a, b)| tc(a) && tc(b))
 }
 
-/// A corrected text as words: each with the speaker its paragraph names (when the text is laid
-/// out like a `txt` export) and whether a paragraph starts at it.
-fn corrected_words(text: &str) -> Vec<(String, Option<String>, bool)> {
+/// How a corrected `txt` paragraph updates its words' speaker attribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpeakerEdit {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+/// Conservative check for whether a line immediately after a timecode range is a speaker label
+/// rather than the first line of a wrapped dialogue paragraph.
+fn looks_like_speaker(line: &str) -> bool {
+    let s = line.trim();
+    !s.is_empty() && s.chars().count() <= 64 && s.split_whitespace().count() <= 6 && !tx::ends_sentence(s) && !s.contains(',')
+}
+
+/// A corrected text as words: `(token, speaker_edit, starts_paragraph, laid_out)`.
+fn corrected_words(text: &str) -> Vec<(String, SpeakerEdit, bool, bool)> {
     let mut out = Vec::new();
     let mut block: Vec<&str> = Vec::new();
     let mut flush = |block: &mut Vec<&str>| {
         let mut lines = block.as_slice();
-        let mut speaker = None;
+        let mut speaker = SpeakerEdit::Keep;
         let mut laid_out = false;
         // the first two lines hold the timecodes and the speaker, in either order
         if lines.len() >= 2 && is_timecode_range(lines[0]) {
             laid_out = true;
             lines = &lines[1..];
-            if lines.len() >= 2 {
-                speaker = Some(lines[0].trim().to_string());
+            if lines.len() >= 2 && looks_like_speaker(lines[0]) {
+                let name = lines[0].trim();
+                speaker = if name == "Unknown" { SpeakerEdit::Clear } else { SpeakerEdit::Set(name.to_string()) };
                 lines = &lines[1..];
             }
         } else if lines.len() >= 3 && is_timecode_range(lines[1]) {
             laid_out = true;
-            speaker = Some(lines[0].trim().to_string());
+            let name = lines[0].trim();
+            speaker = if name.is_empty() || name == "Unknown" { SpeakerEdit::Clear } else { SpeakerEdit::Set(name.to_string()) };
             lines = &lines[2..];
         }
-        let speaker = speaker.filter(|n| !n.is_empty() && n != "Unknown");
         for (i, token) in lines.iter().flat_map(|l| l.split_whitespace()).enumerate() {
-            out.push((token.to_string(), speaker.clone(), laid_out && i == 0));
+            out.push((token.to_string(), speaker.clone(), laid_out && i == 0, laid_out));
         }
         block.clear();
     };
@@ -339,27 +373,37 @@ fn corrected_words(text: &str) -> Vec<(String, Option<String>, bool)> {
     out
 }
 
-/// The filler marks a merge keeps hold their time: a word the merge timed over one (a word added
-/// next to it) keeps only the longer part of its time beside the mark. A word with no time left
-/// beside it is refused rather than the mark shortened, which would change a word nobody edited.
+/// Two-pointer sweep keeping re-timed words clear of preserved filler marks without reordering words.
 fn keep_clear_of(words: &mut [Word], marks: &[Word]) -> Result<()> {
-    for w in words.iter_mut() {
-        for m in marks {
-            if w.start >= m.end || w.end <= m.start {
-                continue;
+    let mut mi = 0usize;
+    let n = words.len();
+    for i in 0..n {
+        let prev_end = if i > 0 { words[i - 1].end } else { Tick::ZERO };
+        let next_start = if i + 1 < n { Some(words[i + 1].start) } else { None };
+        while mi < marks.len() && marks[mi].end <= words[i].start {
+            mi += 1;
+        }
+        let mut j = mi;
+        while j < marks.len() && marks[j].start < words[i].end {
+            let m = &marks[j];
+            let w = &mut words[i];
+            if w.start < m.end && w.end > m.start {
+                let (before, after) = (m.start - w.start, w.end - m.end);
+                if before <= Tick::ZERO && after <= Tick::ZERO {
+                    return Err(EngineError::Other(format!(
+                        "the text puts \"{}\" where a filler mark is, with no time beside it: correct it in the Text panel",
+                        w.text
+                    )));
+                }
+                if before >= after && m.start >= prev_end {
+                    w.end = m.start.max(w.start);
+                } else if next_start.is_none_or(|ns| m.end <= ns) {
+                    w.start = m.end.min(w.end);
+                } else {
+                    w.end = m.start.max(w.start);
+                }
             }
-            let (before, after) = (m.start - w.start, w.end - m.end);
-            if before <= Tick::ZERO && after <= Tick::ZERO {
-                return Err(EngineError::Other(format!(
-                    "the text puts \"{}\" where a filler mark is, with no time beside it: correct it in the Text panel",
-                    w.text
-                )));
-            }
-            if before >= after {
-                w.end = m.start;
-            } else {
-                w.start = m.end;
-            }
+            j += 1;
         }
     }
     Ok(())
@@ -380,7 +424,7 @@ fn merge_text(s: &mut Session, p: &Value) -> Result<Value> {
     if new.is_empty() {
         return Err(EngineError::Other("the text is empty".into()));
     }
-    let tokens: Vec<&str> = new.iter().map(|(t, _, _)| t.as_str()).collect();
+    let tokens: Vec<&str> = new.iter().map(|(t, _, _, _)| t.as_str()).collect();
     // the text file leaves filler marks out: they are not words someone took away, so they stay
     let keep_marks = !tokens.contains(&FILLER_MARK);
     let (marks, spoken): (Vec<Word>, Vec<Word>) = old.words.iter().cloned().partition(|w| keep_marks && w.text == FILLER_MARK);
@@ -390,7 +434,7 @@ fn merge_text(s: &mut Session, p: &Value) -> Result<Value> {
     let mut t = Transcript { words, ..(*old).clone() };
     let mut changed = 0;
     let mut k = 0;
-    for (i, (token, speaker, starts)) in new.iter().enumerate() {
+    for (i, (token, speaker, starts, laid_out)) in new.iter().enumerate() {
         // a word found again is the old word; count the others
         while k < old.words.len() && old.words[k].start < t.words[i].start {
             k += 1;
@@ -398,11 +442,17 @@ fn merge_text(s: &mut Session, p: &Value) -> Result<Value> {
         if old.words.get(k).is_none_or(|w| w.text != *token || w.start != t.words[i].start) {
             changed += 1;
         }
-        if let Some(name) = speaker {
-            t.words[i].speaker = Some(t.speaker_index(name).ok_or_else(|| bad(cmd, "the text names too many speakers"))?);
+        match speaker {
+            SpeakerEdit::Set(name) => {
+                t.words[i].speaker = Some(t.speaker_index(name).ok_or_else(|| bad(cmd, "the text names too many speakers"))?);
+            }
+            SpeakerEdit::Clear => t.words[i].speaker = None,
+            SpeakerEdit::Keep => {}
         }
         if *starts && i > 0 {
             t.words[i].para = Some(true);
+        } else if *laid_out && !*starts && t.words[i].para == Some(true) {
+            t.words[i].para = None;
         }
     }
     t.words.extend(marks);
@@ -435,11 +485,21 @@ fn select_source(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the words are outside the clip"));
     }
     let out = Tick((end.0 - fd.frame_duration().0).max(start.0));
-    if s.state.source_item != Some(media) {
-        s.execute("source.open", json!({"item": media.0}))?;
-    }
-    s.execute("project.setMarks", json!({"item": media.0, "in": start.0, "out": out.0}))?;
-    s.execute("source.setPlayhead", json!({"time": start.0}))?;
+    // Clicking from word to word in Source view merges into one undo step (matching transcript.select).
+    s.edit_merged("Mark Source Selection", "transcript.selectSource", move |pr, st| {
+        let it = pr.item_mut(media).ok_or_else(|| bad(cmd, "no such media item"))?;
+        it.split.video_in = None;
+        it.split.audio_in = None;
+        it.split.video_out = None;
+        it.split.audio_out = None;
+        if let Some(m) = it.as_media_mut() {
+            m.mark_in = Some(start);
+            m.mark_out = Some(out);
+        }
+        st.source_item = Some(media);
+        st.source_playhead = start;
+        Ok(())
+    })?;
     Ok(json!({"item": media.0, "start": start.0, "end": end.0}))
 }
 

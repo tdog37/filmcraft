@@ -7,7 +7,7 @@
 //! A range of the sequence transcript can run through several clips; it is resolved into the run of
 //! media words behind each one ([`runs`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -173,25 +173,56 @@ fn own_text<'a>(s: &'a Session, w: &'a SeqWord) -> &'a str {
     s.project.transcripts.get(&w.item).and_then(|t| t.words.get(w.index)).map_or(w.text.as_str(), |o| o.text.as_str())
 }
 
-/// `tokens` typed over view words `words`, with each word left as the view shows it given back
-/// the clip's own text: a correction does not write a sentence start's capital into the clip,
-/// where the same word may be heard mid-sentence through another clip. A capital typed on purpose
-/// (the word not left as shown) is kept.
-fn as_clip_words(s: &Session, words: &[SeqWord], tokens: &[&str]) -> Vec<String> {
+/// `tokens` typed over view words `words`, with each word left as the view shows it (including
+/// when only its outer punctuation changed) given back the clip's own casing: a correction does
+/// not write a sentence start's auto-capital into the clip, where the same word may be heard
+/// mid-sentence through another clip. A capital typed on purpose is kept.
+fn as_clip_words(s: &Session, words: &[SeqWord], tokens: &[&str], steps: Option<&[Aligned]>) -> Vec<String> {
     let mut out: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
     if words.iter().all(|w| own_text(s, w) == w.text) {
         return out;
     }
-    let old: Vec<String> = words.iter().map(SeqWord::normalized).collect();
-    let new: Vec<String> = tokens.iter().map(|t| normalize_word(t)).collect();
-    for step in align(&old, &new).unwrap_or_default() {
-        if let Aligned::Same(o, t) = step
-            && tokens[t] == words[o].text
-        {
-            out[t] = own_text(s, &words[o]).to_string();
+    let computed;
+    let steps = match steps {
+        Some(s) => s,
+        None => {
+            let old: Vec<String> = words.iter().map(SeqWord::normalized).collect();
+            let new: Vec<String> = tokens.iter().map(|t| normalize_word(t)).collect();
+            computed = align(&old, &new).unwrap_or_default();
+            &computed
+        }
+    };
+    for &step in steps {
+        if let Aligned::Same(o, t) = step {
+            let own = own_text(s, &words[o]);
+            if own == words[o].text {
+                continue;
+            }
+            if tokens[t] == words[o].text {
+                out[t] = own.to_string();
+            } else if strip_outer_punct(tokens[t]) == strip_outer_punct(&words[o].text) {
+                // Only outer punctuation changed (e.g. "The" → "The,"): preserve the clip's own casing.
+                let (lead, _, tail) = split_outer_punct(tokens[t]);
+                let own_core = strip_outer_punct(own);
+                out[t] = format!("{lead}{own_core}{tail}");
+            }
         }
     }
     out
+}
+
+fn split_outer_punct(s: &str) -> (&str, &str, &str) {
+    let start = s.find(char::is_alphanumeric).unwrap_or(s.len());
+    let end = s
+        .rfind(|c: char| c.is_alphanumeric() || filmcraft_project::transcript::is_combining_mark(c))
+        .map(|i| i + s[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(start)
+        .max(start);
+    (&s[..start], &s[start..end], &s[end..])
+}
+
+fn strip_outer_punct(s: &str) -> &str {
+    split_outer_punct(s).1
 }
 
 fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
@@ -201,19 +232,21 @@ fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, to) = bounds_p(p, &words, cmd)?;
     let runs = runs(&words, from, to);
     let typed: Vec<&str> = text.split_whitespace().collect();
-    let clip_words = as_clip_words(s, &words[from..=to], &typed);
-    let tokens: Vec<&str> = clip_words.iter().map(String::as_str).collect();
     let mut changes: Vec<Change> = Vec::new();
+    let tokens_owned: Vec<String>;
     if let [r] = runs.as_slice() {
+        tokens_owned = as_clip_words(s, &words[from..=to], &typed, None);
+        let tokens: Vec<&str> = tokens_owned.iter().map(String::as_str).collect();
         // the text as typed, unless a word left as shown got the clip's own text back
         let text = if tokens == typed { text.to_string() } else { tokens.join(" ") };
         changes.push((r.item, r.lo, r.hi, text));
     } else {
-        // The selection runs through several clips: each new word goes to the clip of the old word
-        // it stands for, and every clip is corrected on its own (their times are not comparable).
+        // Compute one Myers alignment and reuse it for both clip-casing restoration and multi-clip partitioning.
         let old: Vec<String> = words[from..=to].iter().map(SeqWord::normalized).collect();
-        let new: Vec<String> = tokens.iter().map(|t| normalize_word(t)).collect();
+        let new: Vec<String> = typed.iter().map(|t| normalize_word(t)).collect();
         let steps = align(&old, &new).ok_or_else(|| bad(cmd, "the text is too different from the selection to follow; correct a shorter stretch"))?;
+        tokens_owned = as_clip_words(s, &words[from..=to], &typed, Some(&steps));
+        let tokens: Vec<&str> = tokens_owned.iter().map(String::as_str).collect();
         let mut owner = vec![0usize; old.len()];
         let mut k = 0;
         for (ri, r) in runs.iter().enumerate() {
@@ -230,10 +263,6 @@ fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
                 i += 1;
                 continue;
             }
-            // words taken out and put in between two kept ones: the new words are shared out over
-            // the clips of the old ones in order (one for one when the counts match), so a change
-            // across a cut keeps each word in its clip; with none taken out they go with the word
-            // before
             let (mut gone, mut come) = (Vec::new(), Vec::new());
             while let Some(step) = steps.get(i).filter(|s| !matches!(s, Aligned::Same(..))) {
                 match *step {
@@ -259,7 +288,7 @@ fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = working(s);
     apply(&mut next, changes, cmd)?;
     commit(s, "Correct Transcript Text", cmd, next)?;
-    Ok(json!({"words": tokens.len()}))
+    Ok(json!({"words": tokens_owned.len()}))
 }
 
 /// `transcript.replace`: replace what a search finds, everywhere or at one result.
@@ -298,8 +327,15 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         end = h.end;
-        changes.push((r.item, r.lo, r.hi, tx::replaced_text(&words[h.start].text, &words[h.end - 1].text, query_last, with)));
+        let replaced = tx::replaced_text(&words[h.start].text, &words[h.end - 1].text, query_last, with);
+        // Removing a word with `with == ""` must not leave an orphan punctuation token like ",".
+        let replaced = if with.is_empty() && !replaced.chars().any(char::is_alphanumeric) { String::new() } else { replaced };
+        changes.push((r.item, r.lo, r.hi, replaced));
     }
+    if changes.is_empty() {
+        return Ok(json!({"replaced": 0, "results": total, "skipped": skipped}));
+    }
+    let changes = settle(&s.project.transcripts, changes, cmd)?;
     if changes.is_empty() {
         return Ok(json!({"replaced": 0, "results": total, "skipped": skipped}));
     }
@@ -362,14 +398,15 @@ fn set_speaker(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The transcripts a speaker command works on: `item`'s, else those heard in the active sequence,
 /// else every one.
-fn speaker_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<ItemId>> {
+pub(super) fn speaker_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<ItemId>> {
     if let Some(i) = super::item_p(p, cmd)? {
         let item = media_item(s, i).filter(|m| s.project.transcripts.contains_key(m)).ok_or_else(|| bad(cmd, "the item has no transcript"))?;
         return Ok(vec![item]);
     }
+    let mut seen: HashSet<ItemId> = HashSet::new();
     let mut heard: Vec<ItemId> = Vec::new();
     for w in super::sequence_words(s) {
-        if !heard.contains(&w.item) {
+        if seen.insert(w.item) {
             heard.push(w.item);
         }
     }
@@ -417,12 +454,27 @@ fn remove_speaker(s: &mut Session, p: &Value) -> Result<Value> {
     for item in speaker_items(s, p, cmd)? {
         let t = transcript_mut(&mut next, item, cmd)?;
         let Some(index) = t.speakers.iter().position(|k| k.name == name).and_then(|i| u32::try_from(i).ok()) else { continue };
-        let to = match replacement {
-            Some(r) => Some(t.speaker_index(r).ok_or_else(|| bad(cmd, "the transcript has too many speakers"))?),
-            None => None,
-        };
+        let before_speakers: Vec<Option<u32>> = t.words.iter().map(|w| w.speaker).collect();
         moved += t.words.iter().filter(|w| w.speaker == Some(index)).count();
-        t.remove_speaker(index, to);
+        match replacement {
+            Some(r) => {
+                let r_clean = filmcraft_project::transcript::sanitize_speaker_name(r);
+                if let Some(existing) = t.speakers.iter().position(|k| filmcraft_project::transcript::sanitize_speaker_name(&k.name) == r_clean) {
+                    t.remove_speaker(index, u32::try_from(existing).ok());
+                } else {
+                    // Renaming in place never increases speaker count past MAX_SPEAKERS.
+                    t.speakers[index as usize].name = r_clean;
+                }
+            }
+            None => t.remove_speaker(index, None),
+        }
+        // Clear stale manual paragraph joins at edges where the speaker changed.
+        for i in 0..t.words.len() {
+            if t.words[i].speaker != before_speakers[i] {
+                unjoin(t, i);
+                unjoin(t, i + 1);
+            }
+        }
         n += 1;
     }
     if n == 0 {
@@ -433,7 +485,8 @@ fn remove_speaker(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn gap_p(p: &Value) -> Tick {
-    Tick::from_seconds_f64(f64_p(p, "paragraphGapSeconds").unwrap_or(1.5))
+    let secs = f64_p(p, "paragraphGapSeconds").filter(|x| x.is_finite()).unwrap_or(1.5).max(0.0);
+    Tick::from_seconds_f64(secs)
 }
 
 /// `transcript.splitParagraph`: a paragraph starts at word `at`.
@@ -464,7 +517,7 @@ fn merge_paragraphs(s: &mut Session, p: &Value) -> Result<Value> {
     if first == last {
         return Err(EngineError::Other("select text in more than one paragraph to join them".into()));
     }
-    let speaker = words[paras[first].start].speaker.clone();
+    let speaker = words[paras[first].end - 1].speaker.clone();
     let mut next = working(s);
     for r in &paras[first + 1..=last] {
         for (k, i) in r.clone().enumerate() {
