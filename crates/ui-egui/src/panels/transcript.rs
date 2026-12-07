@@ -184,6 +184,15 @@ struct Sizes {
 }
 
 impl Sizes {
+    /// An estimate of a paragraph's height from its word count, for one not measured yet: the
+    /// measured paragraphs' height per word, at least a heading and a line of text.
+    fn per_word(&self, paragraphs: &[std::ops::Range<usize>], text_size: f32) -> impl Fn(usize) -> f32 + use<> {
+        let (h, n) = self.drawn.iter().zip(paragraphs).filter_map(|(s, p)| s.map(|s| (s.y, p.len()))).fold((0.0, 0), |(h, n), (y, k)| (h + y, n + k));
+        let each = if n > 0 { h / n as f32 } else { text_size * 0.25 };
+        let least = 18.0 + text_size * 1.4;
+        move |words| (each * words as f32).max(least)
+    }
+
     /// Forget the sizes when they were measured for another transcript or layout.
     fn keep_for(&mut self, of: SizesFor) {
         if !self.of.same(&of) || self.drawn.len() != of.content.paragraphs.len() {
@@ -238,6 +247,13 @@ impl Default for TranscriptUi {
             shown: None,
             sizes: Sizes::default(),
         }
+    }
+}
+
+impl TranscriptUi {
+    /// How many of the shown transcript's paragraphs have been laid out and measured.
+    pub fn measured_paragraphs(&self) -> usize {
+        self.sizes.drawn.iter().filter(|s| s.is_some()).count()
     }
 }
 
@@ -661,6 +677,9 @@ struct Asked {
     cancel_edit: bool,
     /// The words drawn this frame and where (in the list's scrolled space).
     drawn: Vec<(usize, Rect)>,
+    /// The last word drawn on a section's tint: its index, the section, its rectangle and where
+    /// the next widget goes after it (another widget drawn since breaks the band).
+    band: Option<(usize, usize, Rect, egui::Pos2)>,
 }
 
 /// What the tab reads this frame, or `None` when the transcript has no words.
@@ -1301,6 +1320,7 @@ fn paragraphs(app: &mut FilmcraftApp, ui: &mut egui::Ui, list: Rect, st: &mut Tr
         .show(&mut child, |ui| {
             ui.set_width(lay.full);
             let view = ui.clip_rect().expand(DRAW_MARGIN);
+            let per_word = st.sizes.per_word(&cx.content.paragraphs, lay.size);
             for (pi, pr) in cx.content.paragraphs.iter().enumerate() {
                 if st.filter == Filter::Speakers && cx.content.words[pr.start].speaker != st.speaker {
                     continue;
@@ -1313,6 +1333,12 @@ fn paragraphs(app: &mut FilmcraftApp, ui: &mut egui::Ui, list: Rect, st: &mut Tr
                 match st.sizes.drawn[pi].filter(|size| !wanted && (top + size.y < view.min.y || top > view.max.y)) {
                     Some(size) => {
                         ui.allocate_space(size);
+                    }
+                    // not measured yet and below the view: take an estimate of its height, so
+                    // the first frame lays out what is in view and not every paragraph (those
+                    // before a word the list scrolls to are measured, so the scroll lands true)
+                    None if !wanted && top > view.max.y && target.is_none_or(|i| i < pr.start) => {
+                        ui.allocate_space(vec2(lay.full, per_word(pr.len())));
                     }
                     None => {
                         let size = paragraph(app, ui, st, cx, &lay, out, pi);
@@ -1595,8 +1621,25 @@ fn word(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &S
     // the tab draws its own selection; the label does not also select its text. A word is never
     // broken over two lines: one that does not fit starts the next line whole, so its rectangle
     // (what a click, a drag and the element list test) covers that word and no other
+    let cursor = ui.cursor().min;
     let resp = ui.add(egui::Label::new(text).selectable(false).wrap_mode(egui::TextWrapMode::Extend).sense(Sense::click_and_drag()));
     app.auto.add(&format!("text.transcript.word.{i}"), resp.rect, &w.text);
+    // a section reads as one band: its tint goes on across the space between two of its words
+    // on one line (not over a pause mark or a marker drawn between them)
+    if let (true, Some(k), Some(fill)) = (on_tint, section, tint)
+        && let Some((j, kj, before, after)) = out.band
+        && j + 1 == i
+        && kj == k
+        && after == cursor
+    {
+        let (top, bottom) = (before.min.y.max(resp.rect.min.y), before.max.y.min(resp.rect.max.y));
+        if resp.rect.min.x > before.max.x && bottom > top {
+            let gap = Rect::from_min_max(pos2(before.max.x, top), pos2(resp.rect.min.x, bottom));
+            ui.painter().rect_filled(gap, 0.0, fill);
+            app.auto.add(&format!("text.transcript.sectionGap.{i}"), gap, &lay.marks[k].marker.name);
+        }
+    }
+    out.band = section.filter(|_| on_tint).map(|k| (i, k, resp.rect, ui.cursor().min));
     // assistive technology reads each word as an option of the list, with whether it is selected
     let selected = cx.selected(i);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &w.text));

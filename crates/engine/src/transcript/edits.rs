@@ -167,16 +167,47 @@ fn settle(transcripts: &BTreeMap<ItemId, Arc<Transcript>>, changes: Vec<Change>,
 
 /// `transcript.editText`: the selected words read `text` from now on. The new words take the time
 /// of the words they replace, so the picture and sound are untouched.
+/// The clip's own text of view word `w`: the view gives a sentence start a capital the clip's
+/// word may not have ([`tx::capitalise_sentence_starts`]).
+fn own_text<'a>(s: &'a Session, w: &'a SeqWord) -> &'a str {
+    s.project.transcripts.get(&w.item).and_then(|t| t.words.get(w.index)).map_or(w.text.as_str(), |o| o.text.as_str())
+}
+
+/// `tokens` typed over view words `words`, with each word left as the view shows it given back
+/// the clip's own text: a correction does not write a sentence start's capital into the clip,
+/// where the same word may be heard mid-sentence through another clip. A capital typed on purpose
+/// (the word not left as shown) is kept.
+fn as_clip_words(s: &Session, words: &[SeqWord], tokens: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
+    if words.iter().all(|w| own_text(s, w) == w.text) {
+        return out;
+    }
+    let old: Vec<String> = words.iter().map(SeqWord::normalized).collect();
+    let new: Vec<String> = tokens.iter().map(|t| normalize_word(t)).collect();
+    for step in align(&old, &new).unwrap_or_default() {
+        if let Aligned::Same(o, t) = step
+            && tokens[t] == words[o].text
+        {
+            out[t] = own_text(s, &words[o]).to_string();
+        }
+    }
+    out
+}
+
 fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "transcript.editText";
     let text = str_p(p, "text").ok_or_else(|| bad(cmd, "`text` is required (an empty text removes the words)"))?;
     let words = view_words(s, p, cmd)?;
     let (from, to) = bounds_p(p, &words, cmd)?;
     let runs = runs(&words, from, to);
-    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let typed: Vec<&str> = text.split_whitespace().collect();
+    let clip_words = as_clip_words(s, &words[from..=to], &typed);
+    let tokens: Vec<&str> = clip_words.iter().map(String::as_str).collect();
     let mut changes: Vec<Change> = Vec::new();
     if let [r] = runs.as_slice() {
-        changes.push((r.item, r.lo, r.hi, text.to_string()));
+        // the text as typed, unless a word left as shown got the clip's own text back
+        let text = if tokens == typed { text.to_string() } else { tokens.join(" ") };
+        changes.push((r.item, r.lo, r.hi, text));
     } else {
         // The selection runs through several clips: each new word goes to the clip of the old word
         // it stands for, and every clip is corrected on its own (their times are not comparable).

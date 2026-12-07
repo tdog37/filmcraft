@@ -67,7 +67,8 @@ fn correcting_text_changes_the_words_and_nothing_on_the_timeline() {
     let r = s.execute("transcript.editText", json!({"from": 3, "to": 4, "text": "The second speaker"})).unwrap();
     assert_eq!(r["words"], 3);
     let v = inspect(&mut s);
-    assert_eq!(texts(&v), ["Hello", "um", "World!", "The", "second", "speaker", "here."]);
+    // "second" is the second speaker's first word: it reads with a capital
+    assert_eq!(texts(&v), ["Hello", "um", "World!", "The", "Second", "speaker", "here."]);
     // the kept words keep their times; the added one sits just before the word it was typed at,
     // and the pause before it is still a pause
     assert_eq!(v["words"][4]["start"], before["words"][3]["start"]);
@@ -80,7 +81,7 @@ fn correcting_text_changes_the_words_and_nothing_on_the_timeline() {
 
     // an empty text takes the word out of the transcript (not out of the cut)
     s.execute("transcript.editText", json!({"from": 1, "text": ""})).unwrap();
-    assert_eq!(texts(&inspect(&mut s)), ["Hello", "World!", "The", "second", "speaker", "here."]);
+    assert_eq!(texts(&inspect(&mut s)), ["Hello", "World!", "The", "Second", "speaker", "here."]);
     assert_eq!(*s.active_sequence().unwrap(), sequence);
 
     // by the clip's own word indices (the source view)
@@ -131,7 +132,7 @@ fn find_and_replace() {
     // every result, with more words than it replaces
     let r = s.execute("transcript.replace", json!({"query": "second speaker", "with": "next one up"})).unwrap();
     assert_eq!(r["replaced"], 1);
-    assert_eq!(texts(&inspect(&mut s)), ["Guests,", "um", "world.", "next", "one", "up", "here."]);
+    assert_eq!(texts(&inspect(&mut s)), ["Guests,", "um", "world.", "Next", "one", "up", "here."]);
     let r = s.execute("transcript.replace", json!({"query": "missing", "with": "x"})).unwrap();
     assert_eq!(r["replaced"], 0);
     assert!(s.execute("transcript.replace", json!({"query": "um", "with": "x", "index": 5})).is_err());
@@ -148,14 +149,14 @@ fn speakers_are_reassigned_added_and_removed() {
     let v = inspect(&mut s);
     assert_eq!(
         paragraphs(&v),
-        [("Speaker 1".into(), "Hello um".into()), ("Guest".into(), "world.".into()), ("Speaker 2".into(), "Second speaker here.".into())]
+        [("Speaker 1".into(), "Hello um".into()), ("Guest".into(), "World.".into()), ("Speaker 2".into(), "Second speaker here.".into())]
     );
     assert_eq!(v["speakers"], json!(["Speaker 1", "Guest", "Speaker 2"]));
 
     // an existing name is reused, not added again
     s.execute("transcript.setSpeaker", json!({"from": 3, "to": 5, "speaker": "Guest"})).unwrap();
     assert_eq!(s.project.transcripts[&item].speakers.len(), 3);
-    assert_eq!(paragraphs(&inspect(&mut s)), [("Speaker 1".into(), "Hello um".into()), ("Guest".into(), "world. Second speaker here.".into())]);
+    assert_eq!(paragraphs(&inspect(&mut s)), [("Speaker 1".into(), "Hello um".into()), ("Guest".into(), "World. Second speaker here.".into())]);
 
     // remove a speaker nobody speaks as; then one with words, handing them on
     s.execute("transcript.removeSpeaker", json!({"speaker": "Speaker 2"})).unwrap();
@@ -183,7 +184,7 @@ fn paragraphs_split_and_join() {
     s.execute("transcript.splitParagraph", json!({"at": 4})).unwrap();
     assert_eq!(
         paragraphs(&inspect(&mut s)),
-        [("Speaker 1".into(), "Hello um world.".into()), ("Speaker 2".into(), "Second".into()), ("Speaker 2".into(), "speaker here.".into())]
+        [("Speaker 1".into(), "Hello um world.".into()), ("Speaker 2".into(), "Second".into()), ("Speaker 2".into(), "Speaker here.".into())]
     );
     assert!(s.execute("transcript.splitParagraph", json!({"at": 4})).is_err(), "already a paragraph start");
     assert!(s.execute("transcript.splitParagraph", json!({"at": 0})).is_err());
@@ -191,7 +192,7 @@ fn paragraphs_split_and_join() {
     // join the first two: across the speaker change and the pause, said by the first speaker
     let r = s.execute("transcript.mergeParagraphs", json!({"from": 1, "to": 3})).unwrap();
     assert_eq!(r["paragraphs"], 2);
-    assert_eq!(paragraphs(&inspect(&mut s)), [("Speaker 1".into(), "Hello um world. Second".into()), ("Speaker 2".into(), "speaker here.".into())]);
+    assert_eq!(paragraphs(&inspect(&mut s)), [("Speaker 1".into(), "Hello um world. Second".into()), ("Speaker 2".into(), "Speaker here.".into())]);
     assert!(s.execute("transcript.mergeParagraphs", json!({"from": 0, "to": 2})).is_err(), "one paragraph");
 
     // giving part of a joined paragraph to someone else splits it again there
@@ -229,6 +230,46 @@ fn pauses_and_fillers_are_listed_and_removed_one_at_a_time() {
     assert!(s.active_sequence().unwrap().duration() < before);
     assert!(s.execute("transcript.removePauses", json!({"mode": "delete"})).is_err());
     s.active_sequence().unwrap().check().unwrap();
+}
+
+/// The demo project's first A1 clip saying `words` (text, start and end in seconds, one speaker).
+fn session_saying(words: &[(&str, f64, f64)]) -> Session {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    let a = &s.active_sequence().unwrap().audio_tracks[0].items[0];
+    let (item, sin) = (a.item, a.source_in);
+    let mut t = Transcript { language: "en".into(), ..Default::default() };
+    for &(text, a, b) in words {
+        let mut w = Word::new(text, sin + Tick::from_seconds_f64(a), sin + Tick::from_seconds_f64(b));
+        w.speaker = Some(0);
+        t.words.push(w);
+    }
+    t.normalize();
+    s.transcriber = Some(Arc::new(FixedTranscriber { transcript: t, id: "fixed".into() }));
+    s.execute("transcript.generate", json!({"items": [item.0]})).unwrap();
+    s
+}
+
+fn filler_words(s: &mut Session) -> Vec<String> {
+    let r = s.execute("transcript.findFillers", json!({})).unwrap();
+    r["fillers"].as_array().unwrap().iter().map(|f| f["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn deleting_every_filler_leaves_none_listed() {
+    let said = ["We", "build", "things.", "Yeah.", "um", "Like,", "Ethan,", "you're", "kind", "of", "great."];
+    let words: Vec<(&str, f64, f64)> = said.iter().enumerate().map(|(i, w)| (*w, 0.2 + i as f64 * 0.3, 0.45 + i as f64 * 0.3)).collect();
+    let mut s = session_saying(&words);
+    assert_eq!(filler_words(&mut s), ["Um", "Like,"], "a filler next to a filler is listed with it");
+    // Delete all: one undo step, and nothing left to list
+    let r = s.execute("transcript.removeFillers", json!({})).unwrap();
+    assert_eq!(r["removed"], 2, "{r}");
+    assert_eq!(filler_words(&mut s), Vec::<String>::new());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(filler_words(&mut s), ["Um", "Like,"]);
+    // deleting one: the next is still listed when the list is found again
+    assert_eq!(s.execute("transcript.removeFillers", json!({"at": [4]})).unwrap()["removed"], 1);
+    assert_eq!(filler_words(&mut s), ["Like,"]);
 }
 
 #[test]
@@ -729,10 +770,10 @@ fn words_are_moved_before_another_word_in_one_undo_step() {
 
     // a word to the end: after the last word
     s.execute("transcript.move", json!({"from": 3, "at": 6})).unwrap();
-    assert_eq!(texts(&inspect(&mut s)), ["Second", "speaker", "here.", "um", "world.", "Hello"]);
+    assert_eq!(texts(&inspect(&mut s)), ["Second", "speaker", "here.", "Um", "world.", "Hello"]);
     // later in the text: before a word after them
     s.execute("transcript.move", json!({"from": 3, "at": 5})).unwrap();
-    assert_eq!(texts(&inspect(&mut s)), ["Second", "speaker", "here.", "world.", "um", "Hello"]);
+    assert_eq!(texts(&inspect(&mut s)), ["Second", "speaker", "here.", "World.", "Um", "Hello"]);
     assert_eq!(length(&s), full);
 
     // each move is undone in one step
@@ -1095,7 +1136,7 @@ fn a_word_for_word_correction_across_a_cut_keeps_each_word_in_its_clip() {
     assert_ne!(before["words"][2]["clip"], before["words"][3]["clip"]);
     s.execute("transcript.editText", json!({"from": 2, "to": 3, "text": "red blue"})).unwrap();
     let v = inspect(&mut s);
-    assert_eq!(texts(&v), ["Hello", "um", "red", "blue", "speaker", "here."]);
+    assert_eq!(texts(&v), ["Hello", "um", "red", "Blue", "speaker", "here."]);
     for i in [2, 3] {
         assert_eq!(v["words"][i]["clip"], before["words"][i]["clip"], "word {i}");
         assert_eq!((&v["words"][i]["start"], &v["words"][i]["end"]), (&before["words"][i]["start"], &before["words"][i]["end"]), "word {i}");
@@ -1213,7 +1254,29 @@ fn a_join_between_two_selected_runs_given_one_speaker_stays() {
     let v = s.execute("transcript.inspect", json!({"paragraphGapSeconds": 1.0})).unwrap();
     assert_eq!(
         paragraphs(&v),
-        [("Speaker 1".into(), "Hello um".into()), ("Speaker 2".into(), "world. Second".into()), ("Speaker 1".into(), "speaker here.".into())]
+        [("Speaker 1".into(), "Hello um".into()), ("Speaker 2".into(), "World. Second".into()), ("Speaker 1".into(), "Speaker here.".into())]
     );
+    s.project.transcripts[&item].check().unwrap();
+}
+
+/// A sentence start reads with a capital in the sequence transcript, whether words before it were
+/// removed or a correction left it in lower case; the clip's own words keep their text, and a
+/// correction that leaves such a word as shown does not write the capital into the clip.
+#[test]
+fn sentence_starts_read_with_a_capital_and_the_clip_keeps_its_words() {
+    let (mut s, item) = session();
+    let own = |s: &Session| s.project.transcripts[&item].words.iter().map(|w| w.text.clone()).collect::<Vec<_>>();
+    // a correction leaves the second speaker's first word in lower case
+    s.execute("transcript.editText", json!({"from": 3, "to": 3, "text": "second"})).unwrap();
+    assert_eq!(texts(&inspect(&mut s))[3], "Second");
+    assert_eq!(own(&s)[3], "second");
+    // "Hello um" removed: "world." starts the sequence
+    s.execute("transcript.extract", json!({"from": 0, "to": 1})).unwrap();
+    assert_eq!(texts(&inspect(&mut s)), ["World.", "Second", "speaker", "here."]);
+    assert_eq!(own(&s), ["Hello", "um", "world.", "second", "speaker", "here."]);
+    // a correction typed over the words as shown changes only the word it changes
+    s.execute("transcript.editText", json!({"from": 0, "to": 2, "text": "World. Second voice"})).unwrap();
+    assert_eq!(texts(&inspect(&mut s)), ["World.", "Second", "voice", "here."]);
+    assert_eq!(own(&s), ["Hello", "um", "world.", "second", "voice", "here."]);
     s.project.transcripts[&item].check().unwrap();
 }
