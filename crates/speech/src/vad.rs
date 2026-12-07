@@ -338,26 +338,32 @@ fn hiss(audio: &[f32], frame: usize) -> f32 {
 fn periodicity(audio: &[f32], frame: usize) -> f32 {
     let start = frame.saturating_mul(FRAME);
     let Some(win) = audio.get(start..(start.saturating_add(PITCH_WINDOW)).min(audio.len())) else { return 0.0 };
-    if win.len() <= MAX_LAG + MIN_LAG {
+    let n = win.len();
+    if n <= MAX_LAG + MIN_LAG || n > PITCH_WINDOW {
         return 0.0;
     }
-    let mean = win.iter().sum::<f32>() / win.len() as f32;
-    let x: Vec<f32> = win.iter().map(|v| v - mean).collect();
+    let mean = win.iter().sum::<f32>() / n as f32;
+    let mut x = [0f32; PITCH_WINDOW];
+    let mut prefix = [0f32; PITCH_WINDOW + 1];
+    for i in 0..n {
+        let v = win[i] - mean;
+        x[i] = v;
+        prefix[i + 1] = prefix[i] + v * v;
+    }
+    let total = prefix[n];
     let mut best = 0f32;
-    let mut lag = MIN_LAG;
-    while lag <= MAX_LAG && lag < x.len() {
-        let (head, tail) = (&x[..x.len() - lag], &x[lag..]);
-        let (mut num, mut e0, mut e1) = (0f32, 0f32, 0f32);
-        for (a, b) in head.iter().zip(tail) {
-            num += a * b;
-            e0 += a * a;
-            e1 += b * b;
+    for lag in MIN_LAG..=MAX_LAG.min(n - 1) {
+        let m = n - lag;
+        let mut num = 0f32;
+        for i in 0..m {
+            num += x[i] * x[i + lag];
         }
+        let e0 = prefix[m];
+        let e1 = total - prefix[lag];
         let den = (e0 * e1).sqrt();
         if den > 1e-12 {
             best = best.max(num / den);
         }
-        lag += 2;
     }
     best
 }
@@ -409,7 +415,7 @@ fn trim_unvoiced_edges(audio: &[f32], db: &[f32], loud: &[bool], pitch: &mut Pit
                 let peak = (v.saturating_sub(PEAK_WINDOW_FRAMES).max(a)..=v).filter(|&f| voiced_at(f)).map(level).fold(f32::NEG_INFINITY, f32::max);
                 let last = b.min(v + 1 + TAIL_FRAMES);
                 let mut consonant_end = v + 1;
-                let (mut silent, mut dark) = (0, 0);
+                let (mut silent, mut dark, mut dark_total) = (0, 0, 0);
                 for f in v + 1..last {
                     if !loud.get(f).copied().unwrap_or(false) {
                         if dark > 0 {
@@ -422,16 +428,17 @@ fn trim_unvoiced_edges(audio: &[f32], db: &[f32], loud: &[bool], pitch: &mut Pit
                         }
                     } else if hiss(audio, f) >= HISS || level(f) >= peak - TAIL_DB {
                         consonant_end = f + 1;
-                        (silent, dark) = (0, 0);
+                        (silent, dark, dark_total) = (0, 0, 0);
                     } else {
                         silent = 0;
                         dark += 1;
-                        if dark > DARK_FRAMES {
+                        dark_total += 1;
+                        if dark > DARK_FRAMES || dark_total > DARK_FRAMES {
                             break;
                         }
                     }
                 }
-                if dark > 0 && dark <= DARK_FRAMES && last == b {
+                if dark > 0 && dark_total <= DARK_FRAMES && last == b {
                     consonant_end = b;
                 }
                 new_end = (v + 1 + RELEASE_FRAMES).max(consonant_end).min(b).max(a + MIN_WORD_FRAMES);

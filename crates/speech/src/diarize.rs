@@ -21,6 +21,8 @@
 //! very similar voices or music beds confuse it. Labels are editable in the Text panel (rename a
 //! speaker, or assign words to a speaker by hand), which is the fallback when it gets them wrong.
 
+use std::sync::OnceLock;
+
 use filmcraft_project::{Speaker, Transcript};
 use filmcraft_time::Tick;
 
@@ -93,6 +95,18 @@ pub fn chunks(t: &Transcript, p: &Params) -> Vec<std::ops::Range<usize>> {
     merged
 }
 
+fn dct_table() -> &'static [f32] {
+    static DCT: OnceLock<Vec<f32>> = OnceLock::new();
+    DCT.get_or_init(|| {
+        (0..N_MFCC * N_MELS)
+            .map(|i| {
+                let (k, m) = (i / N_MELS, i % N_MELS);
+                (std::f32::consts::PI * k as f32 * (m as f32 + 0.5) / N_MELS as f32).cos()
+            })
+            .collect()
+    })
+}
+
 /// Per 10 ms frame of `audio`: the number of frames, each frame's energy (dB, the sum of its mel
 /// energies; negative infinity for a frame with no signal at all, so that digital silence is told
 /// from quiet sound before any log floor) and its `N_MFCC` MFCCs (the DCT-II of the log mel
@@ -102,12 +116,7 @@ fn mfcc_frames(audio: &[f32]) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
     // per frame: log energies (dB-ish) and the DCT-II of the log mel
     let mut energy = crate::mel::zeroed(frames, "speaker features")?;
     let mut mfcc = crate::mel::zeroed(frames.checked_mul(N_MFCC).ok_or("the speaker features are too large")?, "speaker features")?;
-    let dct: Vec<f32> = (0..N_MFCC * N_MELS)
-        .map(|i| {
-            let (k, m) = (i / N_MELS, i % N_MELS);
-            (std::f32::consts::PI * k as f32 * (m as f32 + 0.5) / N_MELS as f32).cos()
-        })
-        .collect();
+    let dct = dct_table();
     let mut lm = [0f32; N_MELS];
     for f in 0..frames {
         let mut e = 0f32;
@@ -213,11 +222,11 @@ fn rms_distance(a: &[f32], b: &[f32]) -> f32 {
 /// stretch, or whose answers always outweigh the questions. A chunk with no voiced frames carries no
 /// voice, so the heaviest chunk of the stretch stands in for it; a stretch of silence contributes nothing.
 fn sample_chunks(n: usize, weight: &[f32]) -> Vec<usize> {
+    let w = |i: usize| weight.get(i).copied().unwrap_or(0.0);
     if n <= MAX_CLUSTER_CHUNKS {
-        return (0..n).collect();
+        return (0..n).filter(|&i| w(i) > 0.0).collect();
     }
     const GOLDEN: f64 = 0.618_033_988_749_895;
-    let w = |i: usize| weight.get(i).copied().unwrap_or(0.0);
     (0..MAX_CLUSTER_CHUNKS)
         .filter_map(|k| {
             let lo = k * n / MAX_CLUSTER_CHUNKS;
@@ -289,7 +298,7 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
     let sample = sample_chunks(n, &weight);
     let m = sample.len();
     let vec_of = |s: usize| vecs.get(sample.get(s).copied().unwrap_or(0)).map(Vec::as_slice).unwrap_or(&[]);
-    // average-linkage agglomerative clustering over the sample (indices into `sample`)
+    // UPGMA average-linkage agglomerative clustering via Lance-Williams distance updates
     let mut dist = vec![0f32; m * m];
     for i in 0..m {
         for j in i + 1..m {
@@ -299,15 +308,8 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         }
     }
     let mut clusters: Vec<Vec<usize>> = (0..m).map(|i| vec![i]).collect();
-    let link = |a: &[usize], b: &[usize]| -> f32 {
-        let mut s = 0f32;
-        for &i in a {
-            for &j in b {
-                s += dist.get(i * m + j).copied().unwrap_or(0.0);
-            }
-        }
-        s / (a.len() * b.len()).max(1) as f32
-    };
+    // Active cluster slot index in `dist` (each merged cluster reuses `slot[best.1]`).
+    let mut slot: Vec<usize> = (0..m).collect();
     let max_speakers = p.max_speakers.max(1);
     loop {
         if clusters.len() <= 1 {
@@ -315,8 +317,9 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         }
         let mut best = (f32::INFINITY, 0, 0);
         for i in 0..clusters.len() {
+            let si = slot[i] * m;
             for j in i + 1..clusters.len() {
-                let d = link(&clusters[i], &clusters[j]);
+                let d = dist[si + slot[j]];
                 if d < best.0 {
                     best = (d, i, j);
                 }
@@ -325,8 +328,22 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         if best.0 > p.threshold && clusters.len() <= max_speakers {
             break;
         }
-        let b = clusters.remove(best.2);
-        clusters[best.1].extend(b);
+        let (ci, cj) = (best.1, best.2);
+        let (sa, sb) = (slot[ci], slot[cj]);
+        let (na, nb) = (clusters[ci].len() as f32, clusters[cj].len() as f32);
+        let denom = (na + nb).max(1.0);
+        for k in 0..clusters.len() {
+            if k == ci || k == cj {
+                continue;
+            }
+            let sk = slot[k];
+            let d = (na * dist[sa * m + sk] + nb * dist[sb * m + sk]) / denom;
+            dist[sa * m + sk] = d;
+            dist[sk * m + sa] = d;
+        }
+        let b = clusters.remove(cj);
+        slot.remove(cj);
+        clusters[ci].extend(b);
     }
     // every chunk's cluster: a sampled chunk keeps its own, any other joins the cluster whose
     // sampled members it is closest to on average
@@ -368,7 +385,14 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         if members.len() <= 1 {
             break;
         }
-        let small = members.iter().position(|c| c.iter().map(|&i| weight.get(i).copied().unwrap_or(0.0)).sum::<f32>() < 0.05 * total);
+        // Fold the smallest under-threshold cluster first so noise fragments merge before larger ones.
+        let small = members
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| (idx, c.iter().map(|&i| weight.get(i).copied().unwrap_or(0.0)).sum::<f32>()))
+            .filter(|&(_, w)| w < 0.05 * total)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(idx, _)| idx);
         let Some(si) = small else { break };
         let s = members.remove(si);
         let near = (0..members.len()).map(|a| (link_all(&s, &members[a]), a)).min_by(|x, y| x.0.total_cmp(&y.0)).map_or(0, |x| x.1);

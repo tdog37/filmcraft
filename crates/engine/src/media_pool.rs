@@ -695,6 +695,12 @@ impl MediaSource for UnsupportedAsSlate {
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
         self.inner.audio(start, frames, sample_rate)
     }
+    fn audio_info(&self) -> Option<&filmcraft_media::AudioStreamInfo> {
+        self.inner.audio_info()
+    }
+    fn is_offline_slate(&self) -> bool {
+        self.inner.is_offline_slate()
+    }
     /// The inner source's orientation: the wrapper only changes what a failed frame
     /// shows, never the picture's own geometry.
     fn still_orientation(&self) -> image::metadata::Orientation {
@@ -767,6 +773,12 @@ impl MediaSource for DamagedAsSlate {
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
         self.inner.audio(start, frames, sample_rate)
     }
+    fn audio_info(&self) -> Option<&filmcraft_media::AudioStreamInfo> {
+        self.inner.audio_info()
+    }
+    fn is_offline_slate(&self) -> bool {
+        self.inner.is_offline_slate()
+    }
     /// The inner source's orientation: the wrapper only changes what a failed frame
     /// shows, never the picture's own geometry.
     fn still_orientation(&self) -> image::metadata::Orientation {
@@ -817,6 +829,9 @@ impl MediaSource for ProxySource {
     }
     fn audio_info(&self) -> Option<&filmcraft_media::AudioStreamInfo> {
         self.audio_from.as_ref().unwrap_or(&self.proxy).audio_info()
+    }
+    fn is_offline_slate(&self) -> bool {
+        self.audio_from.as_ref().unwrap_or(&self.proxy).is_offline_slate()
     }
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
         self.audio_from.as_ref().unwrap_or(&self.proxy).audio_stream(stream, start, frames, sample_rate)
