@@ -98,6 +98,9 @@ impl Mfcc {
     pub fn compute(&self, audio: &[f32], dither: f64, seed: u64) -> Vec<[f32; CEPS]> {
         let n = audio.len();
         let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+        if rng == 0 {
+            rng = 1;
+        }
         let mut gauss = move || {
             // Box–Muller from a small xorshift generator
             let mut u = || {
@@ -119,10 +122,12 @@ impl Mfcc {
             while i < 0 || i > last {
                 i = if i < 0 { -i - 1 } else { 2 * last + 1 - i };
             }
-            audio[i as usize] as f64 * 32768.0
+            let v = audio[i as usize];
+            if v.is_finite() { v as f64 * 32768.0 } else { 0.0 }
         };
         let mut out = Vec::with_capacity(Self::frames(n));
-        let mut buf = vec![0.0f64; FFT];
+        let mut buf = [0.0f64; FFT];
+        let mut power = [0.0f64; FFT / 2];
         for f in 0..Self::frames(n) {
             let start = (f * SHIFT) as isize + (SHIFT as isize / 2) - (LENGTH as isize / 2);
             for (j, b) in buf.iter_mut().enumerate().take(LENGTH) {
@@ -140,7 +145,7 @@ impl Mfcc {
                 buf[j] *= self.window[j];
             }
             buf[LENGTH..].fill(0.0);
-            let power = self.power(&buf);
+            self.power(&buf, &mut power);
             let mut logs = [0.0f64; BINS];
             for (b, (first, w)) in self.filters.iter().enumerate() {
                 let e: f64 = w.iter().enumerate().map(|(k, w)| w * power[first + k]).sum();
@@ -157,10 +162,10 @@ impl Mfcc {
     }
 
     /// The power spectrum (bins 0..256) of a 512-sample real frame.
-    fn power(&self, x: &[f64]) -> Vec<f64> {
-        // radix-2 FFT, iterative
-        let mut re = x.to_vec();
-        let mut im = vec![0.0; FFT];
+    fn power(&self, x: &[f64; FFT], out: &mut [f64; FFT / 2]) {
+        // radix-2 FFT, iterative (stack buffers: zero heap allocation per frame)
+        let mut re = *x;
+        let mut im = [0.0f64; FFT];
         let mut j = 0;
         for i in 1..FFT {
             let mut bit = FFT >> 1;
@@ -189,26 +194,81 @@ impl Mfcc {
             }
             len <<= 1;
         }
-        (0..FFT / 2).map(|k| re[k] * re[k] + im[k] * im[k]).collect()
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = re[k] * re[k] + im[k] * im[k];
+        }
     }
 }
 
-/// Subtract the mean of each coefficient over `frames` (cepstral mean normalisation).
-pub fn normalise_mean(frames: &mut [[f32; CEPS]], mean_over: &[[f32; CEPS]]) {
-    if mean_over.is_empty() {
-        return;
-    }
-    let mut m = [0.0f64; CEPS];
-    for f in mean_over {
-        for k in 0..CEPS {
-            m[k] += f64::from(f[k]);
+/// The mean of each coefficient over `ranges` of `frames` (ignoring non-finite entries).
+pub fn mean_over_ranges(frames: &[[f32; CEPS]], ranges: &[(usize, usize)]) -> Option<[f32; CEPS]> {
+    let mut sum = [0.0f64; CEPS];
+    let mut count = 0usize;
+    for &(a, b) in ranges {
+        let a = a.min(frames.len());
+        let b = b.min(frames.len());
+        if a >= b {
+            continue;
+        }
+        for f in &frames[a..b] {
+            if f.iter().all(|v| v.is_finite()) {
+                for k in 0..CEPS {
+                    sum[k] += f64::from(f[k]);
+                }
+                count += 1;
+            }
         }
     }
+    if count == 0 {
+        return None;
+    }
+    let mut out = [0.0f32; CEPS];
+    for k in 0..CEPS {
+        out[k] = (sum[k] / count as f64) as f32;
+    }
+    Some(out)
+}
+
+/// Subtract the mean of each coefficient over `mean_over` (cepstral mean normalisation).
+pub fn normalise_mean(frames: &mut [[f32; CEPS]], mean_over: &[[f32; CEPS]]) {
+    let Some(mean) = mean_over_ranges(mean_over, &[(0, mean_over.len())]) else {
+        return;
+    };
     for f in frames {
         for k in 0..CEPS {
-            f[k] -= (m[k] / mean_over.len() as f64) as f32;
+            f[k] -= mean[k];
         }
     }
+}
+
+/// Splice each frame of `range` with its real neighbours in `all` (clamped at clip ends),
+/// subtract `mean` (CMVN), and project by `lda` into a flat `(range.len() × lda.rows)` buffer.
+pub fn project_range(all: &[[f32; CEPS]], range: std::ops::Range<usize>, mean: &[f32; CEPS], lda: &Matrix) -> Vec<f32> {
+    let width = CEPS * (2 * SPLICE + 1);
+    let total = all.len();
+    if total == 0 || range.start >= range.end {
+        return Vec::new();
+    }
+    let n = range.end.min(total).saturating_sub(range.start);
+    let mut out = Vec::with_capacity(n * lda.rows);
+    let mut spliced = [0.0f32; CEPS * (2 * SPLICE + 1)];
+    for t in range.start..range.start + n {
+        for (o, d) in (-(SPLICE as isize)..=SPLICE as isize).enumerate() {
+            let s = (t as isize + d).clamp(0, total as isize - 1) as usize;
+            for k in 0..CEPS {
+                spliced[o * CEPS + k] = all[s][k] - mean[k];
+            }
+        }
+        for r in 0..lda.rows {
+            let row = lda.row(r);
+            let mut v: f32 = row[..width].iter().zip(&spliced).map(|(a, b)| a * b).sum();
+            if lda.cols > width {
+                v += row[width];
+            }
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// Splice each frame with its neighbours (the edge frames repeated) and project by `lda`

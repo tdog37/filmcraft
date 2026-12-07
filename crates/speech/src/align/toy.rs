@@ -229,7 +229,41 @@ mod tests {
             .collect();
         let r = a.align(&audio(), &mut words);
         assert_eq!((r.placed, r.kept, r.unknown), (3, 1, 1), "{r:?}");
-        assert_eq!((words[2].start, words[2].end), (seconds_tick(1.05), seconds_tick(1.06)));
+        // "zz" moved across 1.05..1.06, so "—" was re-anchored into the gap after "zz"
+        // and normalizing the transcript must keep "zz"'s full aligned span intact.
+        assert!(words[2].start >= words[1].end && words[2].end <= words[3].start, "{:?}", words);
+        let mut tr = filmcraft_project::Transcript { words: words.clone(), ..Default::default() };
+        tr.normalize();
+        assert_eq!(tr.words[1].text, "zz");
+        assert_eq!(tr.words[1].end, words[1].end);
+    }
+
+    #[test]
+    fn nan_samples_and_inverted_word_bounds_never_panic_or_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path()).unwrap();
+        let a = Aligner::load(dir.path(), None).unwrap();
+        let mut sig = audio();
+        sig[100] = f32::NAN;
+        sig[200] = f32::INFINITY;
+        // Inverted word bounds + NaN/Inf samples: must not panic and must produce finite aligned bounds.
+        let mut words = vec![Word::new("aa", seconds_tick(0.80), seconds_tick(0.44)), Word::new("bb", seconds_tick(0.85), seconds_tick(1.10))];
+        let r = a.align(&sig, &mut words);
+        assert!(r.placed + r.kept == words.len());
+        let max_tick = crate::sample_tick(sig.len() as i64);
+        for w in &words {
+            assert!(w.start <= max_tick && w.end <= max_tick);
+        }
+    }
+
+    #[test]
+    fn incompatible_meta_json_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path()).unwrap();
+        std::fs::write(dir.path().join("meta.json"), r#"{"position_dependent_phones": true}"#).unwrap();
+        assert!(Aligner::load(dir.path(), None).is_err());
+        std::fs::write(dir.path().join("meta.json"), r#"{"features": {"use_energy": true}}"#).unwrap();
+        assert!(Aligner::load(dir.path(), None).is_err());
     }
 
     #[test]

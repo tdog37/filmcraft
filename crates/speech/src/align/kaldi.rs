@@ -35,15 +35,23 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], SpeechError> {
-        let s = self.d.get(self.o..self.o + n).ok_or_else(|| bad("file ends early"))?;
-        self.o += n;
+        let end = self.o.checked_add(n).ok_or_else(|| bad("file offset overflow"))?;
+        let s = self.d.get(self.o..end).ok_or_else(|| bad("file ends early"))?;
+        self.o = end;
         Ok(s)
+    }
+
+    fn remaining(&self) -> usize {
+        self.d.len().saturating_sub(self.o)
     }
 
     /// The next token.
     pub fn token(&mut self) -> Result<&'a str, SpeechError> {
         let rest = self.d.get(self.o..).ok_or_else(|| bad("file ends early"))?;
-        let n = rest.iter().position(|&b| b == b' ').ok_or_else(|| bad("token without an end"))?;
+        let skip = rest.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(rest.len());
+        self.o += skip;
+        let rest = self.d.get(self.o..).ok_or_else(|| bad("file ends early"))?;
+        let n = rest.iter().position(u8::is_ascii_whitespace).ok_or_else(|| bad("token without an end"))?;
         let t = std::str::from_utf8(&rest[..n]).map_err(|_| bad("token is not text"))?;
         self.o += n + 1;
         Ok(t)
@@ -100,18 +108,26 @@ impl<'a> Reader<'a> {
         }
         let b = self.take(4)?;
         let n = usize::try_from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])).map_err(|_| bad("negative count"))?;
-        let raw = self.take(n * 4)?;
-        Ok(raw.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect())
+        let bytes = n.checked_mul(4).ok_or_else(|| bad("integer vector too large"))?;
+        let raw = self.take(bytes)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| bad("out of memory reading integer vector"))?;
+        out.extend(raw.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)));
+        Ok(out)
     }
 
     fn floats(&mut self, n: usize, double: bool) -> Result<Vec<f32>, SpeechError> {
+        let stride = if double { 8 } else { 4 };
+        let bytes = n.checked_mul(stride).ok_or_else(|| bad("float array too large"))?;
+        let raw = self.take(bytes)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| bad("out of memory reading float array"))?;
         if double {
-            let raw = self.take(n * 8)?;
-            Ok(raw.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c) as f32).collect())
+            out.extend(raw.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c) as f32));
         } else {
-            let raw = self.take(n * 4)?;
-            Ok(raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+            out.extend(raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
         }
+        Ok(out)
     }
 
     /// A float vector.
@@ -134,7 +150,8 @@ impl<'a> Reader<'a> {
         };
         let rows = self.count()?;
         let cols = self.count()?;
-        Ok(Matrix { rows, cols, data: self.floats(rows * cols, double)? })
+        let elems = rows.checked_mul(cols).ok_or_else(|| bad("matrix dimensions overflow"))?;
+        Ok(Matrix { rows, cols, data: self.floats(elems, double)? })
     }
 }
 
@@ -174,6 +191,15 @@ pub struct TransitionModel {
     log_probs: Vec<f32>,
 }
 
+fn try_vec<T>(n: usize, remaining: usize, min_bytes: usize, what: &str) -> Result<Vec<T>, SpeechError> {
+    if min_bytes > 0 && n > remaining / min_bytes {
+        return Err(bad(format!("{what} count exceeds file size")));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| bad(format!("out of memory for {what}")))?;
+    Ok(v)
+}
+
 impl TransitionModel {
     pub fn read(r: &mut Reader) -> Result<Self, SpeechError> {
         r.expect("<TransitionModel>")?;
@@ -181,14 +207,14 @@ impl TransitionModel {
         let phones = r.int_vec()?;
         let phone2idx = r.int_vec()?;
         let n = r.count()?;
-        let mut entries = Vec::with_capacity(n);
+        let mut entries = try_vec(n, r.remaining(), 5, "topology entries")?;
         for _ in 0..n {
             let states = r.count()?;
-            let mut e = Vec::with_capacity(states);
+            let mut e = try_vec(states, r.remaining(), 10, "topology states")?;
             for _ in 0..states {
                 let pdf = r.int()?;
                 let t = r.count()?;
-                let mut tr = Vec::with_capacity(t);
+                let mut tr = try_vec(t, r.remaining(), 10, "topology transitions")?;
                 for _ in 0..t {
                     let to = r.count()?;
                     tr.push((to, r.float()?));
@@ -198,24 +224,43 @@ impl TransitionModel {
             entries.push(std::sync::Arc::new(e));
         }
         r.expect("</Topology>")?;
-        let max_phone = phones.iter().copied().max().unwrap_or(0).max(0) as usize;
-        let mut topology = vec![None; max_phone + 1];
+        let mut max_phone = 0usize;
         for &p in &phones {
-            let i = phone2idx.get(p as usize).and_then(|&i| usize::try_from(i).ok()).ok_or_else(|| bad("phone without a topology"))?;
-            topology[p as usize] = Some(entries.get(i).ok_or_else(|| bad("topology index out of range"))?.clone());
+            let p = usize::try_from(p).map_err(|_| bad("negative phone id"))?;
+            max_phone = max_phone.max(p);
+        }
+        if max_phone >= phone2idx.len() && !phones.is_empty() {
+            return Err(bad("phone id out of range"));
+        }
+        let mut topology = Vec::new();
+        topology.try_reserve_exact(max_phone.saturating_add(1)).map_err(|_| bad("out of memory for phone topology"))?;
+        topology.resize(max_phone.saturating_add(1), None);
+        for &p in &phones {
+            let p = p as usize;
+            let i = phone2idx.get(p).and_then(|&i| usize::try_from(i).ok()).ok_or_else(|| bad("phone without a topology"))?;
+            topology[p] = Some(entries.get(i).ok_or_else(|| bad("topology index out of range"))?.clone());
         }
         r.expect("<Triples>")?;
         let n = r.count()?;
-        let mut states = HashMap::with_capacity(n);
-        let mut first_id = vec![0; n + 1];
-        let mut next = 1;
+        if n > r.remaining() / 15 {
+            return Err(bad("transition triple count exceeds file size"));
+        }
+        let mut states = HashMap::new();
+        states.try_reserve(n).map_err(|_| bad("out of memory for transition states"))?;
+        let mut first_id = Vec::new();
+        let len = n.checked_add(2).ok_or_else(|| bad("too many transition states"))?;
+        first_id.try_reserve_exact(len).map_err(|_| bad("out of memory for transition table"))?;
+        first_id.resize(len, 0);
+        let mut next = 1usize;
         for s in 1..=n {
             let (phone, hmm, pdf) = (r.count()?, r.count()?, r.count()?);
             states.insert((phone, hmm, pdf), s);
             first_id[s] = next;
             let topo = topology.get(phone).and_then(Option::as_ref).ok_or_else(|| bad("transition-state of an unknown phone"))?;
-            next += topo.get(hmm).ok_or_else(|| bad("transition-state of an unknown HMM state"))?.transitions.len();
+            let deg = topo.get(hmm).ok_or_else(|| bad("transition-state of an unknown HMM state"))?.transitions.len();
+            next = next.checked_add(deg).ok_or_else(|| bad("too many transitions"))?;
         }
+        first_id[n + 1] = next;
         r.expect("</Triples>")?;
         r.expect("<LogProbs>")?;
         let log_probs = r.vector()?;
@@ -227,6 +272,14 @@ impl TransitionModel {
         Ok(Self { topology, states, first_id, log_probs })
     }
 
+    /// Verify every transition-state pdf is in `0..num_pdfs`.
+    pub fn validate_pdfs(&self, num_pdfs: usize) -> Result<(), SpeechError> {
+        if self.states.keys().any(|&(_, _, pdf)| pdf >= num_pdfs) {
+            return Err(bad("transition model references a pdf outside the GMMs"));
+        }
+        Ok(())
+    }
+
     /// The HMM topology of `phone`.
     pub fn topology(&self, phone: usize) -> Option<&[HmmState]> {
         self.topology.get(phone).and_then(Option::as_ref).map(|t| t.as_slice())
@@ -235,7 +288,12 @@ impl TransitionModel {
     /// Log probability of transition `index` out of HMM state `hmm` of `phone` emitting `pdf`.
     pub fn log_prob(&self, phone: usize, hmm: usize, pdf: usize, index: usize) -> Option<f32> {
         let s = *self.states.get(&(phone, hmm, pdf))?;
-        self.log_probs.get(self.first_id[s] + index).copied()
+        let start = self.first_id[s];
+        let end = *self.first_id.get(s + 1)?;
+        if index >= end.saturating_sub(start) {
+            return None;
+        }
+        self.log_probs.get(start + index).copied()
     }
 }
 
@@ -258,25 +316,36 @@ impl Gmms {
         let dim = r.count()?;
         r.expect("<NUMPDFS>")?;
         let n = r.count()?;
-        let mut g = Self { dim, pdfs: Vec::with_capacity(n), gconsts: Vec::new(), means_invvars: Vec::new(), inv_vars: Vec::new() };
+        let pdfs = try_vec(n, r.remaining(), 16, "GMM pdfs")?;
+        let mut g = Self { dim, pdfs, gconsts: Vec::new(), means_invvars: Vec::new(), inv_vars: Vec::new() };
         for _ in 0..n {
             r.expect("<DiagGMM>")?;
-            r.expect("<GCONSTS>")?;
-            let gc = r.vector()?;
+            let gc = if r.peek()? == "<GCONSTS>" {
+                r.expect("<GCONSTS>")?;
+                Some(r.vector()?)
+            } else {
+                None
+            };
             r.expect("<WEIGHTS>")?;
-            let _weights = r.vector()?;
+            let weights = r.vector()?;
             r.expect("<MEANS_INVVARS>")?;
             let m = r.matrix()?;
             r.expect("<INV_VARS>")?;
             let v = r.matrix()?;
             r.expect("</DiagGMM>")?;
-            if m.cols != dim || v.cols != dim || m.rows != gc.len() || v.rows != gc.len() {
+            let comps = weights.len();
+            if m.cols != dim || v.cols != dim || m.rows != comps || v.rows != comps {
                 return Err(bad("GMM sizes do not agree"));
             }
+            let gc = match gc {
+                Some(gc) if gc.len() == comps => gc,
+                Some(_) => return Err(bad("GMM gconsts length does not agree")),
+                None => compute_gconsts(dim, &weights, &m, &v),
+            };
             let a = g.gconsts.len();
             g.gconsts.extend(gc);
             g.means_invvars.extend(m.data);
-            g.inv_vars.extend(v.data);
+            g.inv_vars.extend(v.data.into_iter().map(|iv| 0.5 * iv));
             g.pdfs.push(a..g.gconsts.len());
         }
         Ok(g)
@@ -288,23 +357,63 @@ impl Gmms {
 
     /// Log likelihood of feature vector `x` under pdf `pdf`.
     pub fn log_likelihood(&self, pdf: usize, x: &[f32]) -> f32 {
+        let Some(range) = self.pdfs.get(pdf) else {
+            return f32::NEG_INFINITY;
+        };
         let d = self.dim;
+        if x.len() < d || range.is_empty() {
+            return f32::NEG_INFINITY;
+        }
         let mut best = f32::NEG_INFINITY;
-        let mut ll = Vec::with_capacity(self.pdfs[pdf].len());
-        for c in self.pdfs[pdf].clone() {
-            let (m, v) = (&self.means_invvars[c * d..(c + 1) * d], &self.inv_vars[c * d..(c + 1) * d]);
+        let mut sum_exp = 0.0f32;
+        for c in range.clone() {
+            let (m, hv) = (&self.means_invvars[c * d..(c + 1) * d], &self.inv_vars[c * d..(c + 1) * d]);
             let mut s = self.gconsts[c];
             for k in 0..d {
-                s += x[k] * (m[k] - 0.5 * v[k] * x[k]);
+                let xk = x[k];
+                s += xk * (m[k] - hv[k] * xk);
             }
-            best = best.max(s);
-            ll.push(s);
+            if !s.is_finite() {
+                continue;
+            }
+            if s > best {
+                if best.is_finite() {
+                    sum_exp = sum_exp * (best - s).exp() + 1.0;
+                } else {
+                    sum_exp = 1.0;
+                }
+                best = s;
+            } else {
+                sum_exp += (s - best).exp();
+            }
         }
-        if best == f32::NEG_INFINITY {
-            return best;
+        if !best.is_finite() || sum_exp <= 0.0 {
+            return f32::NEG_INFINITY;
         }
-        best + ll.iter().map(|s| (s - best).exp()).sum::<f32>().ln()
+        best + sum_exp.ln()
     }
+}
+
+fn compute_gconsts(dim: usize, weights: &[f32], means_invvars: &Matrix, inv_vars: &Matrix) -> Vec<f32> {
+    let base = -0.5 * dim as f32 * std::f32::consts::TAU.ln();
+    (0..weights.len())
+        .map(|c| {
+            let w = weights[c];
+            if !(w.is_finite() && w > 0.0) {
+                return f32::NEG_INFINITY;
+            }
+            let m = means_invvars.row(c);
+            let v = inv_vars.row(c);
+            let mut sum = 0.0f32;
+            for k in 0..dim {
+                if !(v[k].is_finite() && v[k] > 0.0) {
+                    return f32::NEG_INFINITY;
+                }
+                sum += v[k].ln() - (m[k] * m[k]) / v[k];
+            }
+            w.ln() + base + 0.5 * sum
+        })
+        .collect()
 }
 
 /// The context tree (`tree_externals.html`): maps a phone in its context and an HMM state's
@@ -349,7 +458,7 @@ impl EventMap {
                 let key = r.int()?;
                 let n = r.count()?;
                 r.expect("(")?;
-                let mut table = Vec::with_capacity(n);
+                let mut table = try_vec(n, r.remaining(), 3, "tree table")?;
                 for _ in 0..n {
                     table.push(EventMap::read(r, depth + 1)?);
                 }
@@ -358,7 +467,9 @@ impl EventMap {
             }
             "SE" => {
                 let key = r.int()?;
-                let values = r.int_vec()?;
+                let mut values = r.int_vec()?;
+                values.sort_unstable();
+                values.dedup();
                 r.expect("{")?;
                 let yes = Box::new(EventMap::read(r, depth + 1)?);
                 let no = Box::new(EventMap::read(r, depth + 1)?);
@@ -390,10 +501,30 @@ impl Tree {
         r.expect("ToPdf")?;
         let map = EventMap::read(r, 0)?;
         // only the phone either side can be context: a window of up to three phones
-        if central >= width.max(1) || central > 1 || width - central > 2 {
+        if width == 0 || central >= width || central > 1 || width - central > 2 {
             return Err(bad("context tree wider than one phone either side"));
         }
         Ok(Self { width, central, map })
+    }
+
+    /// Verify every constant leaf pdf in the tree is in `0..num_pdfs`.
+    pub fn validate_pdfs(&self, num_pdfs: usize) -> Result<(), SpeechError> {
+        let mut stack = vec![&self.map];
+        while let Some(node) = stack.pop() {
+            match node {
+                EventMap::Null => {}
+                EventMap::Constant(p) if *p >= num_pdfs => {
+                    return Err(bad("context tree references a pdf outside the GMMs"));
+                }
+                EventMap::Constant(_) => {}
+                EventMap::Table { table, .. } => stack.extend(table.iter()),
+                EventMap::Split { yes, no, .. } => {
+                    stack.push(yes);
+                    stack.push(no);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The context the tree looks at for `phone` between `left` and `right`.

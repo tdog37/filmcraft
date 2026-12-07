@@ -42,16 +42,26 @@ impl Lexicon {
     /// Read a dictionary, with phone names resolved by `phone`.
     pub fn parse(text: &str, phone: &dyn Fn(&str) -> Option<usize>) -> Result<Self, SpeechError> {
         let mut words: HashMap<String, Vec<Pron>> = HashMap::new();
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (n, line) in text.lines().enumerate() {
             let line = line.trim_end();
             if line.is_empty() {
                 continue;
             }
-            let mut cols = line.split('\t');
-            let Some(word) = cols.next() else { continue };
-            let rest: Vec<&str> = cols.collect();
+            let (word, rest): (&str, Vec<&str>) = if line.contains('\t') {
+                let mut cols = line.split('\t');
+                let Some(word) = cols.next() else { continue };
+                (word.trim(), cols.collect())
+            } else {
+                let mut parts = line.split_whitespace();
+                let Some(word) = parts.next() else { continue };
+                (word, parts.collect())
+            };
+            if word.is_empty() || rest.is_empty() {
+                continue;
+            }
             // the numbers come first; the phones are the last column (or the columns after them)
-            let nums: Vec<f32> = rest.iter().map_while(|c| c.trim().parse::<f32>().ok()).collect();
+            let nums: Vec<f32> = rest.iter().map_while(|c| c.trim().parse::<f32>().ok().filter(|v| v.is_finite())).collect();
             let phones_text = rest[nums.len()..].join(" ");
             let phones = phones_text
                 .split_whitespace()
@@ -60,9 +70,11 @@ impl Lexicon {
             if phones.is_empty() {
                 continue;
             }
+            let clamp_prob = |v: f32, default: f32| if v.is_finite() && v > 0.0 { v } else { default };
             let (prob, after, before, non_before) = match nums.as_slice() {
-                [p, a, b, c, ..] => (*p, Some(*a), *b, *c),
-                [p, ..] => (*p, None, 1.0, 1.0),
+                [p, a, b, c, ..] => (clamp_prob(*p, 1.0), Some(a.clamp(0.0, 1.0)), clamp_prob(*b, 1.0), clamp_prob(*c, 1.0)),
+                [p, a, ..] => (clamp_prob(*p, 1.0), Some(a.clamp(0.0, 1.0)), 1.0, 1.0),
+                [p] => (clamp_prob(*p, 1.0), None, 1.0, 1.0),
                 [] => (1.0, None, 1.0, 1.0),
             };
             words.entry(word.to_lowercase()).or_default().push(Pron {
@@ -72,6 +84,9 @@ impl Lexicon {
                 silence_before: before,
                 non_silence_before: non_before,
             });
+        }
+        if words.is_empty() {
+            return Err(SpeechError::Model("aligner dictionary is empty".into()));
         }
         Ok(Self { words })
     }
@@ -92,15 +107,38 @@ impl Lexicon {
     /// for a part not in the dictionary (said as spoken noise). Empty for a word with no letters
     /// or digits (punctuation only).
     pub fn tokens(&self, word: &str) -> Vec<Option<String>> {
-        let w = clean(word);
+        if word.trim() == filmcraft_project::transcript::FILLER_MARK {
+            // Align a `[filler]` placeholder as spoken noise (`spn`), never the noun "filler".
+            return vec![None];
+        }
+        let mut w = clean(word);
         if w.is_empty() {
             return Vec::new();
         }
         if self.words.contains_key(&w) {
             return vec![Some(w)];
         }
+        // A leading quote mark on a short single-quoted word ("'no'", "'hi'") is punctuation when
+        // the quoted form is not itself a dictionary clitic.
+        if let Some(stripped) = w.strip_prefix('\'')
+            && !stripped.is_empty()
+        {
+            w = stripped.to_string();
+            if self.words.contains_key(&w) {
+                return vec![Some(w)];
+            }
+        }
         let mut out = Vec::new();
-        for part in w.split(['-', '\u{2013}', '\u{2014}']).map(clean).filter(|p| !p.is_empty()) {
+        for raw_part in w.split(['-', '\u{2013}', '\u{2014}']).map(clean).filter(|p| !p.is_empty()) {
+            let part = if self.words.contains_key(&raw_part) {
+                raw_part
+            } else if let Some(s) = raw_part.strip_prefix('\'')
+                && !s.is_empty()
+            {
+                s.to_string()
+            } else {
+                raw_part
+            };
             if self.words.contains_key(&part) {
                 out.push(Some(part));
                 continue;
@@ -109,30 +147,42 @@ impl Lexicon {
                 out.extend(said.into_iter().map(Some));
                 continue;
             }
-            // a clitic the dictionary knows ("'s", "'ll", "n't"…)
-            let split = part.char_indices().filter(|(_, c)| *c == '\'').find_map(|(i, _)| {
-                let (stem, clitic) = (&part[..i], &part[i..]);
-                (!stem.is_empty() && self.words.contains_key(stem) && self.words.contains_key(clitic)).then(|| (stem.to_string(), clitic.to_string()))
-            });
-            // or a number with a clitic ("1's")
-            let split = split.or_else(|| {
-                part.char_indices().filter(|(_, c)| *c == '\'').find_map(|(i, _)| {
-                    let (stem, clitic) = (&part[..i], &part[i..]);
-                    (self.words.contains_key(clitic) && number_words(stem).is_some()).then(|| (stem.to_string(), clitic.to_string()))
-                })
-            });
-            match split {
-                Some((stem, clitic)) => {
-                    match self.spelled(&stem) {
-                        Some(said) => out.extend(said.into_iter().map(Some)),
-                        None => out.push(Some(stem)),
-                    }
-                    out.push(Some(clitic));
-                }
-                None => out.push(None),
+            if let Some(parts) = self.split_clitic(&part) {
+                out.extend(parts.into_iter().map(Some));
+            } else {
+                out.push(None);
             }
         }
         out
+    }
+
+    fn split_clitic(&self, part: &str) -> Option<Vec<String>> {
+        // Explicit "n't" contraction ("mustn't" → "must" + "n't") when the dict has "n't".
+        if let Some(stem) = part.strip_suffix("n't")
+            && !stem.is_empty()
+            && self.words.contains_key("n't")
+            && self.words.contains_key(stem)
+        {
+            return Some(vec![stem.to_string(), "n't".to_string()]);
+        }
+        // Dictionary stem + apostrophe clitic ("father's" → "father" + "'s", never re-decomposed).
+        for (i, _) in part.char_indices().filter(|(_, c)| *c == '\'') {
+            let (stem, clitic) = (&part[..i], &part[i..]);
+            if !stem.is_empty() && self.words.contains_key(stem) && self.words.contains_key(clitic) {
+                return Some(vec![stem.to_string(), clitic.to_string()]);
+            }
+        }
+        // Number stem + apostrophe clitic ("1's" → "one" + "'s"), only if all number words exist.
+        for (i, _) in part.char_indices().filter(|(_, c)| *c == '\'') {
+            let (stem, clitic) = (&part[..i], &part[i..]);
+            if self.words.contains_key(clitic)
+                && let Some(mut said) = number_words(stem).filter(|w| w.iter().all(|w| self.words.contains_key(w)))
+            {
+                said.push(clitic.to_string());
+                return Some(said);
+            }
+        }
+        None
     }
 }
 
@@ -229,12 +279,12 @@ fn cardinal(n: u64, out: &mut Vec<String>) {
 pub fn number_words(text: &str) -> Option<Vec<String>> {
     let (digits, suffix) = text.split_at(text.find(|c: char| !(c.is_ascii_digit() || c == ',')).unwrap_or(text.len()));
     let plain: String = digits.chars().filter(|c| *c != ',').collect();
-    if plain.is_empty() || plain.len() > 6 || (digits.contains(',') && !digits.split(',').skip(1).all(|g| g.len() == 3)) {
+    if plain.is_empty() || plain.len() > 6 || digits.starts_with(',') || (digits.contains(',') && !digits.split(',').skip(1).all(|g| g.len() == 3)) {
         return None;
     }
     let n: u64 = plain.parse().ok()?;
     let mut out = Vec::new();
-    let year = plain.len() == 4 && !digits.contains(',') && ((1100..2000).contains(&n) || (2010..2100).contains(&n));
+    let year = suffix.is_empty() && plain.len() == 4 && !digits.contains(',') && ((1100..2000).contains(&n) || (2010..2100).contains(&n));
     if year {
         cardinal(n / 100, &mut out);
         match n % 100 {
@@ -272,17 +322,21 @@ pub fn number_words(text: &str) -> Option<Vec<String>> {
 }
 
 /// A word as it is looked up: lower case, curly apostrophes made straight, punctuation removed
-/// from its ends (an apostrophe that starts a clitic, as in "'s", is kept).
+/// from its ends (an apostrophe that starts a clitic, as in "'s", and a trailing "%" after a
+/// digit, as in "5%", are kept).
 pub fn clean(word: &str) -> String {
     let w = word.to_lowercase().replace('\u{2019}', "'");
     let keep = |c: char| c.is_alphanumeric();
     let start = w.find(|c: char| keep(c) || c == '\'').unwrap_or(w.len());
-    let end = w.rfind(keep).map(|i| i + w[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(start);
+    let mut end = w.rfind(keep).map(|i| i + w[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(start);
+    if end > start && w[end..].starts_with('%') && w[..end].ends_with(|c: char| c.is_ascii_digit()) {
+        end += 1;
+    }
     if end <= start {
         return String::new();
     }
     let s = &w[start..end];
-    // a quote mark at the start ("'hello") is punctuation unless the rest is a clitic
+    // a quote mark at the start ("'hello") is punctuation unless the rest is a short clitic
     s.strip_prefix('\'').filter(|r| r.len() > 3).map_or_else(|| s.to_string(), str::to_string)
 }
 
@@ -353,5 +407,22 @@ mod tests {
         assert_eq!(l.tokens("hello-there"), [Some("hello".to_string()), Some("there".to_string())]);
         assert_eq!(l.tokens("Zyx"), [None]);
         assert_eq!(l.tokens("--"), Vec::<Option<String>>::new());
+        assert_eq!(l.tokens("[filler]"), [None]);
+        assert_eq!(l.tokens("'hello'"), [Some("hello".to_string())]);
+    }
+
+    #[test]
+    fn clitic_split_keeps_dictionary_stems_and_handles_nt_percent_and_short_quotes() {
+        let phones = ["F", "AA1", "DH", "ER0", "AE1", "T", "HH", "Z", "M", "AH1", "S", "N", "V", "AY1", "P", "EH1", "OW1"];
+        let dict = "father\tF AA1 DH ER0\nfat\tF AE1 T\nher\tHH ER0\n's\tZ\nmust\tM AH1 S T\nn't\tN T\nfive\tF AY1 V\npercent\tP ER0 S EH1 N T\nno\tN OW1\n";
+        let l = Lexicon::parse(dict, &|p| phones.iter().position(|x| *x == p).map(|i| i + 3)).unwrap();
+        let s = |v: &[&str]| v.iter().map(|w| Some(w.to_string())).collect::<Vec<_>>();
+        // "father" is in the dict: must NOT be decomposed into "fat" + "her"
+        assert_eq!(l.tokens("father's"), s(&["father", "'s"]));
+        assert_eq!(l.tokens("mustn't"), s(&["must", "n't"]));
+        assert_eq!(l.tokens("5%"), s(&["five", "percent"]));
+        assert_eq!(l.tokens("'no'"), s(&["no"]));
+        assert_eq!(number_words(",250"), None);
+        assert_eq!(number_words("1990%").map(|v| v.join(" ")).as_deref(), Some("one thousand nine hundred ninety percent"));
     }
 }

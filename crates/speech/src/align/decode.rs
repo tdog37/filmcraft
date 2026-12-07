@@ -17,7 +17,7 @@
 //! search keeps states within `beam` of the best at each frame and tries again with a wider
 //! beam when no path reaches the end.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::kaldi::{Gmms, TransitionModel, Tree};
 use super::lexicon::Pron;
@@ -83,22 +83,78 @@ struct State {
     exit: f32,
 }
 
+/// Cap on simultaneously active states per frame to bound memory and runtime even on retry beams.
+const MAX_ACTIVE_STATES: usize = 2_000;
+
 /// The frames `[first, last]` of each word, or `None` when no path through the piece was found.
 pub fn align(model: &Model, s: &Settings, words: &[Word], frames: &[Vec<f32>]) -> Option<Vec<(usize, usize)>> {
-    if words.is_empty() || frames.is_empty() {
+    let dim = frames.first()?.len();
+    let mut flat = Vec::with_capacity(frames.len().checked_mul(dim)?);
+    for f in frames {
+        if f.len() != dim {
+            return None;
+        }
+        flat.extend_from_slice(f);
+    }
+    align_flat(model, s, words, &flat, dim)
+}
+
+/// Same as [`align`], reading `frames` from a flat row-major `(num_frames × dim)` buffer.
+pub(crate) fn align_flat(model: &Model, s: &Settings, words: &[Word], frames: &[f32], dim: usize) -> Option<Vec<(usize, usize)>> {
+    if words.is_empty() || dim == 0 || frames.len() < dim || !frames.len().is_multiple_of(dim) {
         return None;
     }
+    let num_frames = frames.len() / dim;
     let (states, entry) = graph(model, s, words)?;
-    for beam in [s.beam, s.retry_beam, f32::INFINITY] {
-        if let Some(path) = viterbi(model.gmms, s.acoustic_scale, &states, &entry, frames, beam) {
+    if states.len() > u32::MAX as usize {
+        return None;
+    }
+    // Fail fast if no emitting path through the graph can fit in `num_frames` frames.
+    min_emitting_steps(&states, &entry, num_frames)?;
+    let wide_beam = (s.retry_beam * 4.0).max(160.0);
+    for beam in [s.beam, s.retry_beam, wide_beam] {
+        if let Some(path) = viterbi(model.gmms, s.acoustic_scale, &states, &entry, frames, dim, beam) {
             let mut out: Vec<Option<(usize, usize)>> = vec![None; words.len()];
-            for (t, st) in path.iter().enumerate() {
-                if let Some(w) = states[*st].word {
+            for (t, &st) in path.iter().enumerate() {
+                if let Some(w) = states[st as usize].word {
                     let e = out[w].get_or_insert((t, t));
                     e.1 = t;
                 }
             }
             return out.into_iter().collect();
+        }
+    }
+    None
+}
+
+/// Shortest number of emitting states from `entry` to an exit state, or `None` if > `limit`.
+fn min_emitting_steps(states: &[State], entry: &[(usize, f32)], limit: usize) -> Option<usize> {
+    let mut dist = vec![usize::MAX; states.len()];
+    let mut q = VecDeque::new();
+    for &(st, w) in entry {
+        if w.is_finite() && dist[st] == usize::MAX {
+            dist[st] = 1;
+            if states[st].exit.is_finite() {
+                return Some(1);
+            }
+            if 1 < limit {
+                q.push_back(st);
+            }
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        let next_d = dist[u] + 1;
+        for &(v, w) in &states[u].out {
+            if !w.is_finite() || dist[v] != usize::MAX {
+                continue;
+            }
+            dist[v] = next_d;
+            if states[v].exit.is_finite() {
+                return Some(next_d);
+            }
+            if next_d < limit {
+                q.push_back(v);
+            }
         }
     }
     None
@@ -185,51 +241,32 @@ fn graph(model: &Model, s: &Settings, words: &[Word]) -> Option<(Vec<State>, Vec
     let mut states: Vec<State> = Vec::new();
     // (node, left, right) → (entry state, exits: (state, log weight))
     let mut hmms: HashMap<(usize, usize, usize), (usize, Vec<(usize, f32)>)> = HashMap::new();
+    let num_pdfs = model.gmms.num_pdfs();
     for (n, &(phone, word)) in g.nodes.iter().enumerate() {
         let topo = model.transitions.topology(phone)?;
+        // Deduplicate context-independent phones (e.g. silence) that map every (l, r) to the same pdfs.
+        let mut by_pdfs: HashMap<Vec<Option<usize>>, (usize, Vec<(usize, f32)>)> = HashMap::new();
         for &l in &left[n] {
             for &r in &right[n] {
-                let base = states.len();
                 let mut pdfs = Vec::with_capacity(topo.len());
                 for st in topo {
                     if let Some(class) = st.pdf_class {
-                        pdfs.push(Some(model.tree.pdf(&model.tree.context(l, phone, r), class)?));
+                        let pdf = model.tree.pdf(&model.tree.context(l, phone, r), class)?;
+                        if pdf >= num_pdfs {
+                            return None;
+                        }
+                        pdfs.push(Some(pdf));
                     } else {
                         pdfs.push(None);
                     }
                 }
-                // emitting states are numbered in topology order
-                let index: Vec<Option<usize>> = {
-                    let mut k = base;
-                    pdfs.iter()
-                        .map(|p| {
-                            p.map(|_| {
-                                k += 1;
-                                k - 1
-                            })
-                        })
-                        .collect()
-                };
-                let mut exits = Vec::new();
-                for (h, st) in topo.iter().enumerate() {
-                    let Some(pdf) = pdfs[h] else { continue };
-                    let me = index[h]?;
-                    let lp = |i: usize| model.transitions.log_prob(phone, h, pdf, i);
-                    let self_p = st.transitions.iter().enumerate().find(|(_, (to, _))| *to == h).and_then(|(i, _)| lp(i)).map_or(0.0, f32::exp);
-                    let mut out = Vec::new();
-                    for (i, &(to, _)) in st.transitions.iter().enumerate() {
-                        let p = lp(i)?;
-                        let w =
-                            if to == h { s.self_loop_scale * p } else { s.transition_scale * (p - ln(1.0 - self_p)) + s.self_loop_scale * ln(1.0 - self_p) };
-                        match index.get(to).copied().flatten() {
-                            Some(t) => out.push((t, w)),
-                            None => exits.push((me, w)),
-                        }
-                    }
-                    states.push(State { pdf, word, out, exit: f32::NEG_INFINITY });
+                if let Some(cached) = by_pdfs.get(&pdfs) {
+                    hmms.insert((n, l, r), cached.clone());
+                    continue;
                 }
-                let entry = index.first().copied().flatten()?;
-                hmms.insert((n, l, r), (entry, exits));
+                let built = build_phone_hmm(model, s, phone, word, topo, &pdfs, &mut states)?;
+                by_pdfs.insert(pdfs, built.clone());
+                hmms.insert((n, l, r), built);
             }
         }
     }
@@ -261,51 +298,152 @@ fn graph(model: &Model, s: &Settings, words: &[Word]) -> Option<(Vec<State>, Vec
     Some((states, entry))
 }
 
+/// Append one context-dependent phone HMM to `states` and return `(entry, exits)`.
+fn build_phone_hmm(
+    model: &Model,
+    s: &Settings,
+    phone: usize,
+    word: Option<usize>,
+    topo: &[super::kaldi::HmmState],
+    pdfs: &[Option<usize>],
+    states: &mut Vec<State>,
+) -> Option<(usize, Vec<(usize, f32)>)> {
+    let base = states.len();
+    let index: Vec<Option<usize>> = {
+        let mut k = base;
+        pdfs.iter()
+            .map(|p| {
+                p.map(|_| {
+                    k += 1;
+                    k - 1
+                })
+            })
+            .collect()
+    };
+    let mut exits = Vec::new();
+    for (h, st) in topo.iter().enumerate() {
+        let Some(pdf) = pdfs[h] else { continue };
+        let me = index[h]?;
+        let lp = |i: usize| model.transitions.log_prob(phone, h, pdf, i);
+        let self_p = st.transitions.iter().enumerate().find(|(_, (to, _))| *to == h).and_then(|(i, _)| lp(i)).map_or(0.0, f32::exp);
+        let non_self_log = if self_p > 0.0 && self_p < 1.0 - 1e-6 { (1.0 - self_p).ln() } else { 0.0 };
+        let mut out = Vec::new();
+        for (i, &(to, _)) in st.transitions.iter().enumerate() {
+            let p = lp(i)?;
+            let w = if to == h {
+                s.self_loop_scale * p
+            } else if self_p > 0.0 && self_p < 1.0 - 1e-6 {
+                s.transition_scale * (p - non_self_log) + s.self_loop_scale * non_self_log
+            } else {
+                s.transition_scale * p
+            };
+            match index.get(to).copied()? {
+                Some(t) => out.push((t, w)),
+                None => exits.push((me, w)),
+            }
+        }
+        states.push(State { pdf, word, out, exit: f32::NEG_INFINITY });
+    }
+    let entry = index.first().copied().flatten()?;
+    Some((entry, exits))
+}
+
+/// Generation-stamped flat acoustic-score cache indexed by `pdf` (zero hashing).
+struct AcousticCache {
+    entries: Vec<(u32, f32)>,
+    epoch: u32,
+}
+
+impl AcousticCache {
+    fn new(num_pdfs: usize) -> Self {
+        Self { entries: vec![(0, 0.0); num_pdfs], epoch: 1 }
+    }
+
+    fn next_frame(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill((0, 0.0));
+            self.epoch = 1;
+        }
+    }
+
+    fn score(&mut self, gmms: &Gmms, scale: f32, pdf: usize, x: &[f32]) -> f32 {
+        if let Some(slot) = self.entries.get_mut(pdf) {
+            if slot.0 == self.epoch {
+                return slot.1;
+            }
+            let v = scale * gmms.log_likelihood(pdf, x);
+            *slot = (self.epoch, v);
+            v
+        } else {
+            f32::NEG_INFINITY
+        }
+    }
+}
+
 /// The best state sequence (one state per frame) within `beam`, or `None` when no path ends.
-fn viterbi(gmms: &Gmms, scale: f32, states: &[State], entry: &[(usize, f32)], frames: &[Vec<f32>], beam: f32) -> Option<Vec<usize>> {
+fn viterbi(gmms: &Gmms, scale: f32, states: &[State], entry: &[(usize, f32)], frames: &[f32], dim: usize, beam: f32) -> Option<Vec<u32>> {
     let n = states.len();
+    let num_frames = frames.len() / dim;
     let mut score = vec![f32::NEG_INFINITY; n];
     let mut next = vec![f32::NEG_INFINITY; n];
-    let mut from = vec![usize::MAX; n];
-    // per frame: (state, the state before it)
-    let mut back: Vec<Vec<(usize, usize)>> = Vec::with_capacity(frames.len());
-    let mut cache: HashMap<usize, f32> = HashMap::new();
-    let ac = |pdf: usize, x: &[f32], cache: &mut HashMap<usize, f32>| *cache.entry(pdf).or_insert_with(|| scale * gmms.log_likelihood(pdf, x));
+    let mut from = vec![u32::MAX; n];
+    // per frame: sorted (state, predecessor) pairs for O(log active) backtrace
+    let mut back: Vec<Vec<(u32, u32)>> = Vec::with_capacity(num_frames);
+    let mut cache = AcousticCache::new(gmms.num_pdfs());
     let mut active: Vec<usize> = Vec::new();
     let mut seen = vec![false; n];
     for &(st, w) in entry {
+        if !w.is_finite() {
+            continue;
+        }
         if w > score[st] {
             score[st] = w;
-            from[st] = usize::MAX;
+            from[st] = u32::MAX;
         }
         if !seen[st] {
             seen[st] = true;
             active.push(st);
         }
     }
-    for st in &active {
-        score[*st] += ac(states[*st].pdf, &frames[0], &mut cache);
+    let f0 = &frames[..dim];
+    active.retain(|&st| {
+        score[st] += cache.score(gmms, scale, states[st].pdf, f0);
+        score[st].is_finite()
+    });
+    if active.is_empty() {
+        return None;
     }
-    back.push(active.iter().map(|&s| (s, usize::MAX)).collect());
-    for x in frames.iter().skip(1) {
-        cache.clear();
-        let best = active.iter().map(|&s| score[s]).fold(f32::NEG_INFINITY, f32::max);
-        if best == f32::NEG_INFINITY {
+    back.push(Vec::new());
+    for t in 1..num_frames {
+        let x = &frames[t * dim..(t + 1) * dim];
+        cache.next_frame();
+        let best = active.iter().map(|&s| score[s]).filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        if !best.is_finite() {
             return None;
+        }
+        let mut cutoff = best - beam;
+        if active.len() > MAX_ACTIVE_STATES {
+            let mut vals: Vec<f32> = active.iter().map(|&s| score[s]).filter(|v| v.is_finite()).collect();
+            if vals.len() > MAX_ACTIVE_STATES {
+                let nth = vals.len() - MAX_ACTIVE_STATES;
+                let (_, &mut cap, _) = vals.select_nth_unstable_by(nth, f32::total_cmp);
+                cutoff = cutoff.max(cap);
+            }
         }
         let mut touched: Vec<usize> = Vec::new();
         for &s in &active {
-            if score[s] < best - beam {
+            if !score[s].is_finite() || score[s] < cutoff {
                 continue;
             }
-            for &(t, w) in &states[s].out {
+            for &(dst, w) in &states[s].out {
                 let v = score[s] + w;
-                if v > next[t] {
-                    if next[t] == f32::NEG_INFINITY {
-                        touched.push(t);
+                if v.is_finite() && v > next[dst] {
+                    if !next[dst].is_finite() {
+                        touched.push(dst);
                     }
-                    next[t] = v;
-                    from[t] = s;
+                    next[dst] = v;
+                    from[dst] = s as u32;
                 }
             }
         }
@@ -313,23 +451,36 @@ fn viterbi(gmms: &Gmms, scale: f32, states: &[State], entry: &[(usize, f32)], fr
             score[s] = f32::NEG_INFINITY;
         }
         let mut frame_back = Vec::with_capacity(touched.len());
-        for &t in &touched {
-            score[t] = next[t] + ac(states[t].pdf, x, &mut cache);
-            next[t] = f32::NEG_INFINITY;
-            frame_back.push((t, from[t]));
+        let mut next_active = Vec::with_capacity(touched.len());
+        for &dst in &touched {
+            let v = next[dst] + cache.score(gmms, scale, states[dst].pdf, x);
+            next[dst] = f32::NEG_INFINITY;
+            if v.is_finite() {
+                score[dst] = v;
+                next_active.push(dst);
+                frame_back.push((dst as u32, from[dst]));
+            }
         }
+        if next_active.is_empty() {
+            return None;
+        }
+        frame_back.sort_unstable_by_key(|&(s, _)| s);
         back.push(frame_back);
-        active = touched;
+        active = next_active;
     }
-    let (mut st, total) = active.iter().map(|&s| (s, score[s] + states[s].exit)).max_by(|a, b| a.1.total_cmp(&b.1))?;
-    if total == f32::NEG_INFINITY {
-        return None;
-    }
-    let mut path = vec![0; frames.len()];
-    for t in (0..frames.len()).rev() {
+    let (mut st, _) = active
+        .iter()
+        .filter_map(|&s| {
+            let total = score[s] + states[s].exit;
+            total.is_finite().then_some((s as u32, total))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let mut path = vec![0u32; num_frames];
+    for t in (0..num_frames).rev() {
         path[t] = st;
         if t > 0 {
-            st = back[t].iter().find(|(s, _)| *s == st).map(|&(_, f)| f)?;
+            let idx = back[t].binary_search_by_key(&st, |&(s, _)| s).ok()?;
+            st = back[t][idx].1;
         }
     }
     Some(path)
