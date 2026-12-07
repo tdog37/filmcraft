@@ -505,14 +505,22 @@ fn project_panel(app: &mut FilmcraftApp, op: &str) -> Result<Value, String> {
 
 // ------------------------------------------------------------------ Text panel (transcript)
 
-/// Cut, Copy and Paste in the sequence transcript: the selected words' clips go to the clipboard
-/// (Cut also closes the gap), and Paste inserts them before the selection (the playhead with
-/// nothing selected), so moving words moves the footage.
+/// Cut, Copy and Paste in the transcript: in the sequence view, selected words' clips go to the
+/// clipboard (Cut also closes the gap) and Paste inserts them before the selection (or at the
+/// playhead with nothing selected). In the source view, Copy puts the selected text on the OS
+/// clipboard while Cut and Paste are refused rather than acting on the Timeline.
 fn text_panel_clipboard(app: &mut FilmcraftApp, op: &str) -> Result<Value, String> {
-    if crate::panels::transcript::view(app) != Some(crate::panels::transcript_cache::View::Sequence) {
+    let view = crate::panels::transcript::view(app);
+    let sel = crate::panels::transcript::selection(app).map(|(a, b)| (a.min(b), a.max(b)));
+    if view != Some(crate::panels::transcript_cache::View::Sequence) {
+        if op == "copy" && view.is_some() {
+            return match sel {
+                Some((a, b)) => Ok(json!({"from": a, "to": b, "copiedText": true})),
+                None => Err(tl!("select text in the transcript").into()),
+            };
+        }
         return Err(tl!("a clip's own transcript is not cut; Insert or Overwrite the selection, or switch to the sequence transcript").into());
     }
-    let sel = crate::panels::transcript::selection(app).map(|(a, b)| (a.min(b), a.max(b)));
     let r = match (op, sel) {
         ("paste", Some((at, _))) => app.session.execute("transcript.paste", json!({"at": at})),
         ("paste", None) => app.session.execute("transcript.paste", json!({})),
@@ -520,9 +528,10 @@ fn text_panel_clipboard(app: &mut FilmcraftApp, op: &str) -> Result<Value, Strin
         ("cut", Some((a, b))) => app.session.execute("transcript.extract", json!({"from": a, "to": b})),
         (_, Some((a, b))) => return app.session.execute("transcript.copy", json!({"from": a, "to": b})).map_err(|e| e.to_string()),
     };
+    let val = r.map_err(|e| e.to_string())?;
     // the words moved: what was selected is somewhere else now
     app.ui.transcript_sel = None;
-    r.map_err(|e| e.to_string())
+    Ok(val)
 }
 
 /// The selected words and their footage moved before the previous word or sentence, or after the
@@ -558,7 +567,11 @@ fn move_selected_words(
     };
     let r = app.session.execute("transcript.move", json!({"from": a, "to": b, "at": at})).map_err(|e| e.to_string())?;
     let k = b - a;
-    let (a, b) = if at > b { (at - k - 1, at - 1) } else { (at, at + k) };
+    let fallback = if at > b { (at - k - 1, at - 1) } else { (at, at + k) };
+    let (a, b) = match (r.get("from").and_then(Value::as_u64), r.get("to").and_then(Value::as_u64)) {
+        (Some(f), Some(t)) => (f as usize, t as usize),
+        _ => fallback,
+    };
     app.ui.transcript_sel = Some((a, b));
     app.ui.transcript.scroll_to = Some(a);
     Ok(r)
@@ -577,14 +590,12 @@ pub(crate) fn text_panel_in(app: &mut FilmcraftApp, ctx: &egui::Context, op: &st
     r
 }
 
-/// The words selected in the sequence transcript, as one text.
-fn selected_transcript_text(app: &FilmcraftApp) -> Option<String> {
-    if app.ui.transcript.source {
-        return None;
-    }
+/// The words selected in the active transcript view (sequence or source), as one text.
+fn selected_transcript_text(app: &mut FilmcraftApp) -> Option<String> {
+    let view = crate::panels::transcript::view(app)?;
     let (a, b) = crate::panels::transcript::selection(app).map(|(a, b)| (a.min(b), a.max(b)))?;
-    let words = filmcraft_engine::transcript::sequence_words(&app.session);
-    let text: Vec<&str> = words.get(a..=b)?.iter().map(|w| w.text.as_str()).collect();
+    let content = app.transcript_cache.view_content(&app.session, view);
+    let text: Vec<&str> = content.words.get(a..=b)?.iter().map(|w| w.text.as_str()).collect();
     Some(text.join(" "))
 }
 
@@ -595,7 +606,12 @@ pub(crate) fn text_panel(app: &mut FilmcraftApp, op: &str) -> Result<Value, Stri
     if op == "showProgramTranscript" {
         app.show_panel(PanelKind::Text);
         app.ui.text_tab = "Transcript".into();
+        if app.ui.transcript.source {
+            app.ui.transcript_sel = None;
+            app.ui.transcript.editing = None;
+        }
         app.ui.transcript.source = false;
+        app.ui.transcript.follow_monitor = false;
         return Ok(json!({"tab": "Transcript"}));
     }
     if app.ui.text_tab != "Transcript" {
@@ -609,23 +625,21 @@ pub(crate) fn text_panel(app: &mut FilmcraftApp, op: &str) -> Result<Value, Stri
     // the transcript on show: the sequence's, or the Source monitor clip's
     use crate::panels::transcript_cache::View;
     let view = crate::panels::transcript::view(app).ok_or(tl!("no clip is open in the Source monitor"))?;
-    let words = match view {
-        View::Sequence => filmcraft_engine::transcript::sequence_words(&app.session),
-        View::Source(item) => filmcraft_engine::transcript::source_words(&app.session, item),
-    };
+    let content = app.transcript_cache.view_content(&app.session, view);
+    let words = &content.words;
     if words.is_empty() {
         return Err(if view == View::Sequence { tl!("the sequence has no transcript") } else { tl!("the clip has no transcript") }.into());
     }
     if op.starts_with("move") {
-        return move_selected_words(app, view, &words, op);
+        return move_selected_words(app, view, words, op);
     }
     let n = words.len();
-    let paras = filmcraft_edit::transcript::paragraphs(&words, filmcraft_time::Tick::from_seconds_f64(1.5));
-    let para_of = |i: usize| paras.iter().position(|p| p.contains(&i)).unwrap_or(0);
+    let paras = &content.paragraphs;
+    let para_of = |i: usize| paras.partition_point(|p| p.end <= i).min(paras.len().saturating_sub(1));
     // a selection left over from a longer transcript (e.g. after `transcript.extract` over the control channel) counts as none, as when drawing
     let playhead = if view == View::Sequence { app.session.playhead() } else { app.session.state.source_playhead };
     let (anchor, cur) = crate::panels::transcript::selection(app).filter(|(a, b)| *a < n && *b < n).unwrap_or_else(|| {
-        let i = filmcraft_edit::transcript::word_at(&words, playhead).unwrap_or(0);
+        let i = filmcraft_edit::transcript::word_at(words, playhead).unwrap_or(0);
         (i, i)
     });
     let line = |i: usize, d: i64| -> usize {
@@ -657,15 +671,18 @@ pub(crate) fn text_panel(app: &mut FilmcraftApp, op: &str) -> Result<Value, Stri
         }
         _ => return Err(format!("unknown Text panel command `{op}`")),
     };
-    app.ui.transcript_sel = Some(if extend { (anchor, to) } else { (to, to) });
+    let (sa, sb) = if extend { (anchor, to) } else { (to, to) };
+    app.ui.transcript_sel = Some((sa, sb));
+    app.ui.transcript.scroll_to = Some(to);
     // the playhead follows the caret
+    let target_start = words[to].start;
     match view {
-        View::Sequence => app.session.set_playhead(words[to].start),
+        View::Sequence => app.session.set_playhead(target_start),
         View::Source(_) => {
-            app.session.execute("source.setPlayhead", json!({"time": words[to].start.0})).map_err(|e| e.to_string())?;
+            app.session.execute("source.setPlayhead", json!({"time": target_start.0})).map_err(|e| e.to_string())?;
         }
     }
-    Ok(json!({"selection": [anchor.min(to), anchor.max(to)], "word": to}))
+    Ok(json!({"selection": [sa.min(sb), sa.max(sb)], "word": to}))
 }
 
 #[cfg(test)]

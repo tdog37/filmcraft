@@ -533,7 +533,7 @@ pub struct UiState {
     pub caption_search: String,
     /// Text panel ▸ Transcript: selected words of the sequence transcript (anchor, end; indices as
     /// `transcript.inspect` lists them).
-    #[serde(default)]
+    #[serde(skip)]
     pub transcript_sel: Option<(usize, usize)>,
     /// Text panel ▸ Transcript: search text.
     #[serde(default)]

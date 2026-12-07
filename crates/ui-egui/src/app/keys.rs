@@ -200,10 +200,10 @@ impl FilmcraftApp {
                 }
                 continue;
             }
-            // Mark In/Out in the Source monitor when it has focus.
+            // Mark In/Out in the Source monitor (or Source transcript) when it has focus.
             let params = if let Some(p) = clear {
                 p
-            } else if self.ui.focused == PanelKind::Source
+            } else if menus::targets_source(self, &json!({}))
                 && (matches!(id.as_str(), "markers.markIn" | "markers.markOut" | "markers.clearInOut")
                     || id.starts_with("markers.markSplit")
                     || id.starts_with("markers.goToSplit"))

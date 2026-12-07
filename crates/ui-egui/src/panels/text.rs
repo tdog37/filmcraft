@@ -50,6 +50,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         app.auto.add(&format!("text.tab.{tab}"), r, tab);
         if resp.clicked() {
+            if tab != "Transcript" {
+                app.ui.transcript.editing = None;
+            }
             app.ui.text_tab = tab.to_string();
         }
         x += w + 6.0;
@@ -70,6 +73,9 @@ pub(super) fn tool_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, ic
     }
     icons::paint(ui.painter(), r.shrink(5.0), icon, if enabled { t.icon } else { t.text_faint });
     app.auto.add(id, r, label);
+    if let Some(e) = app.auto.elements.last_mut() {
+        e.enabled = Some(enabled);
+    }
     resp.on_hover_text(label).clicked() && enabled
 }
 
@@ -198,14 +204,39 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if current.is_none() {
         ui.data_mut(|d| d.remove::<u64>(egui::Id::unique("caption-follow")));
     }
+    let heights_key = egui::Id::unique(("cap-heights", track.id.0, (list.width() as i32)));
+    let mut heights: std::collections::HashMap<u64, f32> = ui.data(|d| d.get_temp(heights_key)).unwrap_or_default();
+    let default_row_h = if heights.is_empty() { 88.0 } else { heights.values().sum::<f32>() / heights.len() as f32 };
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("caption-scroll").show(&mut child, |ui| {
         ui.set_width(list.width() - 12.0);
+        let view = ui.clip_rect().expand(240.0);
         let mut shown = 0;
         for (n, c) in track.captions.iter().enumerate() {
             if !q.is_empty() && !c.text.to_lowercase().contains(&q) && !c.speaker.as_deref().unwrap_or("").to_lowercase().contains(&q) {
                 continue;
             }
             shown += 1;
+            let text_id = egui::Id::unique(("cap-text", c.id.0)).with("te");
+            let in_id = egui::Id::unique(("cap-tc", c.id.0, "in")).with("te");
+            let out_id = egui::Id::unique(("cap-tc", c.id.0, "out")).with("te");
+            let focused = ui.memory(|m| m.has_focus(text_id) || m.has_focus(in_id) || m.has_focus(out_id));
+            let follow_id = egui::Id::unique("caption-follow");
+            let wants_follow =
+                current == Some(c.id) && ui.data(|d| d.get_temp::<u64>(follow_id)) != Some(c.id.0) && !crate::framework::field_focused(ui.ctx(), None);
+            let top = ui.cursor().min.y;
+            if !focused && !wants_follow {
+                let skip_h = match heights.get(&c.id.0).copied() {
+                    Some(h) if top + h < view.min.y || top > view.max.y => Some(h),
+                    None if top > view.max.y => Some(default_row_h + c.text.lines().count().saturating_sub(1) as f32 * 18.0),
+                    _ => None,
+                };
+                if let Some(h) = skip_h {
+                    let (_, row) = ui.allocate_space(vec2(list.width() - 12.0, h));
+                    app.auto.add(&format!("text.captions.{}.row", c.id.0), row, &c.text);
+                    ui.add_space(2.0);
+                    continue;
+                }
+            }
             let selected = sel.contains(&c.id);
             let fill = if selected {
                 t.row_selected
@@ -290,14 +321,17 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 });
             });
             let row = fr.response.rect;
+            heights.insert(c.id.0, row.height());
             if current == Some(c.id) {
                 ui.painter().rect_stroke(row, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
                 // the list follows the playhead: each caption it reaches is brought to the middle
                 // once, but never while a field is being edited
-                let follow = egui::Id::unique("caption-follow");
-                if ui.data(|d| d.get_temp::<u64>(follow)) != Some(c.id.0) && !crate::framework::field_focused(ui.ctx(), None) {
+                if wants_follow {
                     ui.scroll_to_rect(row, Some(egui::Align::Center));
-                    ui.data_mut(|d| d.insert_temp(follow, c.id.0));
+                    let clip = ui.clip_rect();
+                    if row.center().y >= clip.min.y && row.center().y <= clip.max.y {
+                        ui.data_mut(|d| d.insert_temp(follow_id, c.id.0));
+                    }
                 }
             }
             app.auto.add(&format!("text.captions.{}.row", c.id.0), row, &c.text);
@@ -314,6 +348,7 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             );
         }
     });
+    ui.data_mut(|d| d.insert_temp(heights_key, heights));
     run(app, ui, actions);
 }
 

@@ -1,12 +1,14 @@
-//! Derived transcript data survives playhead movement and UI redraws, but never project edits.
+//! Derived transcript data survives playhead movement, marks, markers, and unrelated project
+//! edits, refreshing only when the transcripts or audible audio clip layout actually change.
 
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
-use filmcraft_edit::transcript::{Pause, SearchOptions, SeqWord, find_fillers, paragraphs, pauses, search_with};
+use filmcraft_edit::transcript::{Pause, SearchOptions, SeqWord, find_fillers_for_language, paragraphs, pauses, search_with};
 use filmcraft_engine::Session;
-use filmcraft_project::{ItemId, Project};
-use filmcraft_time::Tick;
+use filmcraft_project::{ClipId, ItemId, Project, Sequence, Transcript};
+use filmcraft_time::{Tick, TimeRange};
 
 #[derive(Default)]
 pub(crate) struct Content {
@@ -18,6 +20,8 @@ pub(crate) struct Content {
     pub filler: Vec<bool>,
     /// The speakers in the order they first speak.
     pub speakers: Vec<String>,
+    /// The single source media item backing all words, if there is only one.
+    pub one_item: Option<ItemId>,
 }
 
 /// What a search found: the matches, and whether word `i` is in one.
@@ -35,11 +39,131 @@ pub(crate) enum View {
     Source(ItemId),
 }
 
+/// Minimal structural fingerprint of an audible clip placement that can affect sequence words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipSig {
+    depth: u8,
+    track: usize,
+    clip: ClipId,
+    item: ItemId,
+    resolved: Option<(ItemId, Option<TimeRange>)>,
+    start: Tick,
+    duration: Tick,
+    source_in: Tick,
+    speed_bits: u64,
+    reverse: bool,
+    frame_hold: Option<Tick>,
+    time_remap: bool,
+}
+
+/// Structural key capturing only the project state that can change the derived transcript content:
+/// the view, active sequence, audible audio clip placements (including nested sequences), and the
+/// `Arc` identities of referenced transcripts. Ignores `mark_in`/`mark_out`, markers, video tracks,
+/// captions, and unrelated effects.
+struct TranscriptKey {
+    view: View,
+    active_sequence: Option<ItemId>,
+    source_resolved: Option<(ItemId, Option<TimeRange>)>,
+    clips: Vec<ClipSig>,
+    transcripts: Vec<(ItemId, Weak<Transcript>)>,
+}
+
+impl TranscriptKey {
+    fn for_session(session: &Session, view: View) -> Self {
+        let project = &session.project;
+        let active_sequence = session.state.active_sequence;
+        let mut transcripts: BTreeMap<ItemId, Weak<Transcript>> = BTreeMap::new();
+        let mut clips = Vec::new();
+        let mut source_resolved = None;
+
+        match view {
+            View::Source(item) => {
+                source_resolved = project.resolve_media(item).map(|(root, _, range)| (root, range));
+                let root = source_resolved.map_or(item, |(r, _)| r);
+                if let Some(tr) = project.transcripts.get(&root) {
+                    transcripts.insert(root, Arc::downgrade(tr));
+                }
+            }
+            View::Sequence => {
+                if let Some(seq) = active_sequence.and_then(|id| project.sequence(id)) {
+                    let mut visited = HashSet::new();
+                    if let Some(id) = active_sequence {
+                        visited.insert(id);
+                    }
+                    collect_sequence_sig(project, seq, 0, &mut visited, &mut clips, &mut transcripts);
+                }
+            }
+        }
+
+        Self { view, active_sequence, source_resolved, clips, transcripts: transcripts.into_iter().collect() }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.view == other.view
+            && self.active_sequence == other.active_sequence
+            && self.source_resolved == other.source_resolved
+            && self.clips == other.clips
+            && self.transcripts.len() == other.transcripts.len()
+            && self.transcripts.iter().zip(&other.transcripts).all(|((ai, aw), (bi, bw))| ai == bi && aw.ptr_eq(bw))
+    }
+}
+
+fn collect_sequence_sig(
+    project: &Project,
+    seq: &Sequence,
+    depth: u8,
+    visited: &mut HashSet<ItemId>,
+    clips: &mut Vec<ClipSig>,
+    transcripts: &mut BTreeMap<ItemId, Weak<Transcript>>,
+) {
+    if depth >= 8 {
+        return;
+    }
+    let any_solo = seq.audio_tracks.iter().any(|t| t.solo);
+    for (track_idx, track) in seq.audio_tracks.iter().enumerate() {
+        if !track.enabled || track.muted || (any_solo && !track.solo) {
+            continue;
+        }
+        for c in &track.items {
+            if !c.enabled {
+                continue;
+            }
+            let time_remap = c.effects.iter().any(|e| e.enabled && e.effect == "time_remap" && e.params.get("speed").is_some_and(|p| !p.keyframes.is_empty()));
+            let resolved = project.resolve_media(c.item).map(|(root, _, range)| (root, range));
+            clips.push(ClipSig {
+                depth,
+                track: track_idx,
+                clip: c.id,
+                item: c.item,
+                resolved,
+                start: c.start,
+                duration: c.duration,
+                source_in: c.source_in,
+                speed_bits: c.speed.to_bits(),
+                reverse: c.reverse,
+                frame_hold: c.frame_hold,
+                time_remap,
+            });
+            let root = resolved.map_or(c.item, |(r, _)| r);
+            if let Some(tr) = project.transcripts.get(&root) {
+                transcripts.entry(root).or_insert_with(|| Arc::downgrade(tr));
+            }
+            if let Some(nested) = project.sequence(c.item)
+                && visited.insert(c.item)
+            {
+                collect_sequence_sig(project, nested, depth + 1, visited, clips, transcripts);
+                visited.remove(&c.item);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TranscriptCache {
-    // A weak key neither retains a closed project nor allows an allocation address to be reused.
+    // Fast-path weak key skips structural signature building when the Project Arc is unchanged.
     project: Weak<Project>,
     view: (View, Option<ItemId>),
+    key: Option<TranscriptKey>,
     content: Arc<Content>,
     query: Option<(String, SearchOptions)>,
     hits: Arc<Hits>,
@@ -49,34 +173,49 @@ pub(crate) struct TranscriptCache {
 
 impl TranscriptCache {
     pub fn view_content(&mut self, session: &Session, view: View) -> Arc<Content> {
-        let key = (view, session.state.active_sequence);
+        let view_id = (view, session.state.active_sequence);
         let project = Arc::downgrade(&session.project);
-        if !self.project.ptr_eq(&project) || self.view != key {
-            let words = match view {
-                View::Sequence => filmcraft_engine::transcript::sequence_words(session),
-                View::Source(item) => filmcraft_engine::transcript::source_words(session, item),
-            };
-            let paragraphs = paragraphs(&words, Tick::from_seconds_f64(1.5));
-            let fillers: Vec<String> = filmcraft_edit::transcript::DEFAULT_FILLERS.iter().map(|f| f.to_string()).collect();
-            let fillers = find_fillers(&words, &fillers);
-            let mut filler = vec![false; words.len()];
-            for r in &fillers {
-                filler[r.clone()].fill(true);
-            }
-            let mut speakers: Vec<String> = Vec::new();
-            for w in &words {
-                if let Some(n) = &w.speaker
-                    && !speakers.contains(n)
-                {
-                    speakers.push(n.clone());
-                }
-            }
-            self.content = Arc::new(Content { words, paragraphs, fillers, filler, speakers });
-            self.project = project;
-            self.view = key;
-            self.query = None;
-            self.pause_min = None;
+        if self.project.ptr_eq(&project) && self.view == view_id {
+            return self.content.clone();
         }
+        let next_key = TranscriptKey::for_session(session, view);
+        if self.key.as_ref().is_some_and(|k| k.matches(&next_key)) {
+            self.project = project;
+            self.view = view_id;
+            return self.content.clone();
+        }
+
+        let words = match view {
+            View::Sequence => filmcraft_engine::transcript::sequence_words(session),
+            View::Source(item) => filmcraft_engine::transcript::source_words(session, item),
+        };
+        let paragraphs = paragraphs(&words, Tick::from_seconds_f64(1.5));
+        let lang = words.first().and_then(|w| session.project.transcripts.get(&w.item)).map_or("en", |t| t.language.as_str());
+        let default_fillers: Vec<String> = filmcraft_edit::transcript::DEFAULT_FILLERS.iter().map(|f| f.to_string()).collect();
+        let fillers = find_fillers_for_language(&words, &default_fillers, lang);
+        let mut filler = vec![false; words.len()];
+        for r in &fillers {
+            filler[r.clone()].fill(true);
+        }
+        let mut speakers: Vec<String> = Vec::new();
+        let mut seen_speakers: HashSet<&str> = HashSet::new();
+        for w in &words {
+            if let Some(n) = &w.speaker
+                && seen_speakers.insert(n.as_str())
+            {
+                speakers.push(n.clone());
+            }
+        }
+        let one_item = match view {
+            View::Source(item) => Some(item),
+            View::Sequence => words.first().map(|w| w.item).filter(|&first| words.iter().all(|w| w.item == first)),
+        };
+        self.content = Arc::new(Content { words, paragraphs, fillers, filler, speakers, one_item });
+        self.project = project;
+        self.view = view_id;
+        self.key = Some(next_key);
+        self.query = None;
+        self.pause_min = None;
         self.content.clone()
     }
 
@@ -195,5 +334,36 @@ mod tests {
         let (hits, want) = (cache.hits("ye", SearchOptions::default()), fresh.hits("ye", SearchOptions::default()));
         assert_eq!((&hits.ranges, &hits.flags), (&want.ranges, &want.flags));
         assert_eq!(cache.pauses(Tick::from_seconds_f64(1.0)), fresh.pauses(Tick::from_seconds_f64(1.0)));
+    }
+
+    #[test]
+    fn marks_and_markers_do_not_invalidate_cached_transcript_content() {
+        let mut s = Session::default();
+        s.execute("file.openDemoProject", json!({})).unwrap();
+        let clip = s.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+        s.execute(
+            "transcript.set",
+            json!({"item": clip.item.0, "transcript": {"language": "en", "words": [
+                {"text": "Hello", "start": clip.source_in.0, "end": clip.source_in.0 + 10_000_000_000i64},
+                {"text": "world.", "start": clip.source_in.0 + 10_000_000_000i64, "end": clip.source_in.0 + 20_000_000_000i64},
+            ]}}),
+        )
+        .unwrap();
+        let mut cache = TranscriptCache::default();
+        let before = cache.view_content(&s, View::Sequence);
+        assert_eq!(before.words.len(), 2);
+        // Selecting words sets mark_in / mark_out on the sequence, creating a new Arc<Project>,
+        // but must NOT rebuild the transcript content or invalidate cached hits.
+        s.execute("transcript.select", json!({"from": 0, "to": 1})).unwrap();
+        assert!(Arc::ptr_eq(&before, &cache.view_content(&s, View::Sequence)));
+        // Adding a sequence marker must NOT invalidate the transcript content either.
+        s.execute("markers.add", json!({"time": 0, "name": "Beat"})).unwrap();
+        assert!(Arc::ptr_eq(&before, &cache.view_content(&s, View::Sequence)));
+        // Muting the audio track DOES change the audible transcript and must invalidate.
+        let seq_id = s.state.active_sequence.unwrap();
+        Arc::make_mut(&mut s.project).sequence_mut(seq_id).unwrap().audio_tracks[0].muted = true;
+        let after_mute = cache.view_content(&s, View::Sequence);
+        assert!(!Arc::ptr_eq(&before, &after_mute));
+        assert!(after_mute.words.is_empty());
     }
 }

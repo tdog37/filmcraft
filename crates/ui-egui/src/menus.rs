@@ -203,7 +203,10 @@ pub fn targets_source(app: &FilmcraftApp, params: &Value) -> bool {
     match params.get("monitor").and_then(Value::as_str) {
         Some("source") => true,
         Some(_) => false,
-        None => app.ui.mode != Mode::Export && app.ui.focused == PanelKind::Source,
+        None => {
+            app.ui.mode != Mode::Export
+                && (app.ui.focused == PanelKind::Source || (app.ui.focused == PanelKind::Text && app.ui.text_tab == "Transcript" && app.ui.transcript.source))
+        }
     }
 }
 
@@ -318,11 +321,17 @@ fn sequence_words_selected(app: &FilmcraftApp) -> bool {
     app.ui.focused == PanelKind::Text && app.ui.text_tab == "Transcript" && !app.ui.transcript.source && crate::panels::transcript::selection(app).is_some()
 }
 
+/// Whether the Text panel has the keyboard with words of the source transcript selected.
+fn source_words_selected(app: &FilmcraftApp) -> bool {
+    app.ui.focused == PanelKind::Text && app.ui.text_tab == "Transcript" && app.ui.transcript.source && crate::panels::transcript::selection(app).is_some()
+}
+
 /// The Transcript tab's own Cut, Copy, Paste, Delete or Ripple Delete for the Edit menu command
-/// `id`, when the tab has the keyboard and words of the sequence transcript are selected: the
-/// commands then act on those words (Delete lifts them, Ripple Delete also closes the gap). In the
-/// source view Cut, Delete and Ripple Delete are refused there. With nothing selected, a text
-/// field in use, or the command sent as `engine.execute`, the commands keep their usual meaning.
+/// `id`, when the tab has the keyboard: in the sequence view the commands act on the selected
+/// words (and Paste inserts at the selection or playhead even with nothing selected). In the
+/// source view Copy copies the selected text to the OS clipboard, while Cut, Paste, Delete and
+/// Ripple Delete are refused rather than falling through to Timeline clips left selected. With a
+/// text field in use or a command sent as `engine.execute`, the commands keep their usual meaning.
 fn transcript_edit_op(app: &FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<&'static str> {
     let op = match id {
         "edit.cut" => "cut",
@@ -332,12 +341,64 @@ fn transcript_edit_op(app: &FilmcraftApp, ctx: &egui::Context, id: &str, params:
         "edit.rippleDelete" => "rippleDelete",
         _ => return None,
     };
-    let in_transcript = app.ui.focused == PanelKind::Text && app.ui.text_tab == "Transcript" && crate::panels::transcript::selection(app).is_some();
-    // a clip's own words are not cut: the Text panel refuses Cut, Clear and Ripple Delete there
-    // rather than letting them fall through to the Timeline clips left selected
-    let acts = !app.ui.transcript.source || matches!(op, "cut" | "delete" | "rippleDelete");
+    let in_tab = app.ui.focused == PanelKind::Text && app.ui.text_tab == "Transcript";
+    let ready = op == "paste" || crate::panels::transcript::selection(app).is_some();
     // an engine command sent over the control channel is the engine's, not the tab's
-    (!app.engine_call && in_transcript && acts && !ctx.text_edit_focused() && params.as_object().is_none_or(|map| map.is_empty())).then_some(op)
+    (!app.engine_call && in_tab && ready && !ctx.text_edit_focused() && params.as_object().is_none_or(|map| map.is_empty())).then_some(op)
+}
+
+/// Handle Select All / Deselect All in the Transcript tab, and sync Source In/Out before a
+/// keyboard Insert / Overwrite from a Source transcript selection.
+fn transcript_menu_intercept(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<Value, String>> {
+    if app.engine_call || app.ui.focused != PanelKind::Text || app.ui.text_tab != "Transcript" || ctx.text_edit_focused() {
+        return None;
+    }
+    match id {
+        "edit.selectAll" => {
+            let Some(view) = crate::panels::transcript::view(app) else { return Some(Ok(Value::Null)) };
+            let n = app.transcript_cache.view_content(&app.session, view).words.len();
+            if n == 0 {
+                return Some(Ok(Value::Null));
+            }
+            let (cmd, p) = crate::panels::transcript::select_command(view, 0, n - 1);
+            let res = app.session.execute(&cmd, p).map_err(|e| e.to_string());
+            if res.is_ok() {
+                app.ui.transcript_sel = Some((0, n - 1));
+            }
+            Some(res)
+        }
+        "edit.deselectAll" => {
+            app.ui.transcript_sel = None;
+            let p = if app.ui.transcript.source { json!({"target": "source"}) } else { json!({}) };
+            let _ = app.session.execute("markers.clearInOut", p);
+            Some(Ok(Value::Null))
+        }
+        "source.insert" | "source.overwrite" if source_words_selected(app) => {
+            if let (Some((a, b)), Some(item)) = (crate::panels::transcript::selection(app), crate::panels::transcript::source_media(app)) {
+                let (cmd, p) = crate::panels::transcript::select_command(crate::panels::transcript_cache::View::Source(item), a, b);
+                if let Err(e) = app.session.execute(&cmd, p) {
+                    return Some(Err(e.to_string()));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Whether the Transcript tab enables Edit menu item `id` regardless of Timeline selection.
+fn transcript_menu_enabled(app: &FilmcraftApp, id: &str) -> bool {
+    if app.ui.focused != PanelKind::Text || app.ui.text_tab != "Transcript" {
+        return false;
+    }
+    match id {
+        "edit.cut" | "edit.clear" | "edit.rippleDelete" => sequence_words_selected(app),
+        "edit.copy" => sequence_words_selected(app) || source_words_selected(app),
+        "edit.paste" | "edit.pasteInsert" => !app.ui.transcript.source && !app.session.state.clipboard.is_empty(),
+        "edit.selectAll" => crate::panels::transcript::view(app).is_some(),
+        "edit.deselectAll" => crate::panels::transcript::selection(app).is_some(),
+        _ => false,
+    }
 }
 
 /// Execute a UI or engine command by id.
@@ -378,6 +439,9 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     }
     if id == "edit.selectAll" && (crate::panels::graphics::select_all_edited_text(app) || crate::panels::effect_controls::select_all_keyframes(app)) {
         return Ok(Value::Null);
+    }
+    if let Some(res) = transcript_menu_intercept(app, ctx, id) {
+        return res;
     }
     // Insert / Overwrite of a first clip that doesn't match the empty sequence: the Clip Mismatch
     // Warning asks first, from a menu (`engine.execute` keeps the sequence settings, #1540)
@@ -936,7 +1000,9 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     let filled_clipboard = match id {
         "edit.copy" | "edit.cut" => r.is_ok(),
         // over a range with no clips on the targeted tracks they leave the clipboard (and the OS one) as it was
-        "sequence.lift" | "sequence.extract" => r.as_ref().is_ok_and(|v| v["copied"].as_u64().is_some_and(|n| n > 0)),
+        "sequence.lift" | "sequence.extract" | "transcript.extract" | "transcript.lift" | "transcript.copy" => {
+            r.as_ref().is_ok_and(|v| v["copied"].as_u64().is_some_and(|n| n > 0))
+        }
         _ => false,
     };
     if filled_clipboard {
@@ -981,6 +1047,9 @@ pub fn activate_native(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str) ->
         return Ok(graphic_text_command(app, ctx, id));
     }
     let (Some(window), Some(text)) = (text_field_window(ctx), text_command(id, ctx.os().is_mac())) else {
+        if let Some((cmd, p)) = crate::panels::transcript::section_from_selection(app, ctx, id, &json!({})) {
+            return invoke_command(app, ctx, &cmd, p);
+        }
         if let Some(reply) = open_marker_at_playhead(app, id, &json!({})) {
             return Ok(reply);
         }
@@ -1244,9 +1313,9 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
         {
             it.enabled = enabled;
         }
-        // with words of the sequence transcript selected these act on the words (see
-        // `transcript_edit_op`), whether or not a Timeline clip is selected
-        if matches!(it.id.as_str(), "edit.cut" | "edit.copy" | "edit.clear" | "edit.rippleDelete") && sequence_words_selected(app) {
+        // with words of the transcript selected (or clipboard ready to paste) these act on the
+        // transcript (see `transcript_edit_op`), whether or not a Timeline clip is selected
+        if transcript_menu_enabled(app, &it.id) {
             it.enabled = true;
         }
         if let Some(on) = engine_toggle(&app.session, &it.id) {

@@ -1319,3 +1319,57 @@ fn a_sections_tint_runs_across_the_spaces_between_its_words() {
         assert!(rect(&mut d, &format!("text.transcript.sectionGap.{i}")).is_none(), "no tint before word {i}");
     }
 }
+
+/// Select All / Deselect All, Paste with no selection at the playhead, Source-view Copy text /
+/// refused Paste, and Unassign speaker all behave predictably without touching the Timeline.
+#[test]
+fn select_all_source_clipboard_and_unassign_speaker() {
+    let (mut d, item) = talk();
+    // Cmd+A / Select All selects every word; Deselect All clears the selection
+    d.click_settle("text.transcript.word.1", 3);
+    d.ok("ui.menu.invoke", json!({"id": "edit.selectAll"}));
+    d.frames(2);
+    assert_eq!(d.harness.state().ui.transcript_sel, Some((0, 5)));
+    d.ok("ui.menu.invoke", json!({"id": "edit.deselectAll"}));
+    d.frames(2);
+    assert_eq!(d.harness.state().ui.transcript_sel, None);
+
+    // Cut word 0 (clears selection), then Paste with NO selection puts it back at the playhead
+    let full = d.harness.state().session.active_sequence().unwrap().duration();
+    d.click_settle("text.transcript.word.0", 3);
+    d.ok("ui.menu.invoke", json!({"id": "edit.cut"}));
+    d.frames(2);
+    assert_eq!(d.harness.state().ui.transcript_sel, None);
+    d.ok("ui.menu.invoke", json!({"id": "edit.paste"}));
+    d.frames(3);
+    assert_eq!(d.harness.state().session.active_sequence().unwrap().duration(), full);
+
+    // Unassign speaker clears the speaker label on the paragraph
+    d.click_settle("text.transcript.speaker.1", 3);
+    d.click_settle("text.transcript.speaker.unassign", 3);
+    assert_eq!(sequence_text(&mut d)[1].0, "");
+
+    // Source view: Copy puts selected words on OS clipboard, Paste is refused cleanly
+    d.ok("ui.set", json!({"workspace": "Transcript"}));
+    d.frames(2);
+    d.ok("engine.execute", json!({"command": "source.open", "params": {"item": item}}));
+    d.frames(2);
+    d.click_settle("text.transcript.view.source", 3);
+    d.click_settle("text.transcript.word.0", 3);
+    d.ok("ui.menu.invoke", json!({"id": "edit.copy"}));
+    let mut copied = None;
+    for _ in 0..4 {
+        copied = copied.or_else(|| {
+            d.harness.output().platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+        });
+        d.frames(1);
+    }
+    assert_eq!(copied.as_deref(), Some("Hello"));
+    let seq_before = d.harness.state().session.active_sequence().unwrap().clone();
+    let paste_res = d.call("ui.menu.invoke", json!({"id": "edit.paste"}));
+    assert!(paste_res["error"].as_str().is_some_and(|e| e.contains("not cut")), "{paste_res}");
+    assert_eq!(*d.harness.state().session.active_sequence().unwrap(), seq_before);
+}
