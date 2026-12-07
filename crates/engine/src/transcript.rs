@@ -44,6 +44,12 @@ pub fn speech_available() -> bool {
     filmcraft_speech::available()
 }
 
+/// Whether a forced-aligner acoustic model is configured (`FILMCRAFT_ALIGNER` or `<models>/aligner`).
+pub fn aligner_available() -> bool {
+    let dir = std::env::var_os("FILMCRAFT_ALIGNER").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).or_else(|| models_dir().map(|d| d.join("aligner")));
+    dir.is_some_and(|d| d.join("final.mdl").is_file())
+}
+
 /// The words of the active sequence's transcript (resolving subclips and nested sequences).
 pub fn sequence_words(s: &Session) -> Vec<SeqWord> {
     match s.active_sequence() {
