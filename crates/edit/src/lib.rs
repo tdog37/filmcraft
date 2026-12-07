@@ -424,6 +424,138 @@ pub fn extract(seq: &mut Sequence, tracks: &[TrackId], range: TimeRange, ctx: &m
     removed
 }
 
+/// Slice `[seg_start, seg_end)` out of `item` (with `item.start <= seg_start < seg_end <= item.end()`),
+/// updating `source_in` consistently with [`split_track_item`].
+fn slice_track_item(item: &TrackItem, seg_start: Tick, seg_end: Tick, new_id: Option<ClipId>, new_link: Option<u64>) -> TrackItem {
+    let mut out = item.clone();
+    let left_trim = seg_start - item.start;
+    let right_trim = item.end() - seg_end;
+    out.start = seg_start;
+    out.duration = seg_end - seg_start;
+    if !out.reverse && out.frame_hold.is_none() {
+        if left_trim > Tick::ZERO {
+            out.source_in += Tick((left_trim.0 as f64 * out.speed.abs()).round() as i64);
+        }
+    } else if out.reverse && right_trim > Tick::ZERO {
+        let total_src = Tick((item.duration.0 as f64 * item.speed.abs()).round() as i64);
+        let kept_from_start = Tick(((seg_end - item.start).0 as f64 * item.speed.abs()).round() as i64);
+        out.source_in = item.source_in + (total_src - kept_from_start);
+    }
+    if let Some(id) = new_id {
+        out.id = id;
+    }
+    if let Some(l) = new_link {
+        out.link = Some(l);
+    }
+    out
+}
+
+/// Remove a sorted, disjoint, non-empty list of `ranges` from `track` in a single `O(C + R)` pass
+/// (optionally closing gaps when `ripple` is true) and prune orphan transitions once.
+fn clear_track_ranges_batch(track: &mut Track, ranges: &[TimeRange], ripple: bool, ctx: &mut EditCtx, links: &mut HashMap<(u64, Tick), u64>) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut prefix = Vec::with_capacity(ranges.len() + 1);
+    prefix.push(Tick::ZERO);
+    for r in ranges {
+        prefix.push(*prefix.last().unwrap_or(&Tick::ZERO) + r.duration);
+    }
+    let shift_at = |t: Tick| -> Tick {
+        if !ripple {
+            return Tick::ZERO;
+        }
+        let k = ranges.partition_point(|r| r.end() <= t);
+        prefix[k]
+    };
+
+    let old_items = std::mem::take(&mut track.items);
+    let mut out_items = Vec::with_capacity(old_items.len() + ranges.len());
+    // Maps (old_clip_id) -> (last_piece_id, last_piece_orig_start) for rebinding outgoing transitions.
+    let mut right_edge_rebind: HashMap<ClipId, (ClipId, Tick)> = HashMap::new();
+    let mut ri = 0usize;
+
+    for mut item in old_items {
+        while ri < ranges.len() && ranges[ri].end() <= item.start {
+            ri += 1;
+        }
+        if ri >= ranges.len() || ranges[ri].start >= item.end() {
+            item.start -= shift_at(item.start);
+            out_items.push(item);
+            continue;
+        }
+        let item_end = item.end();
+        let mut cursor = item.start;
+        let mut j = ri;
+        while j < ranges.len() && ranges[j].start < item_end {
+            let r = ranges[j];
+            if r.start > cursor {
+                let is_left = cursor == item.start;
+                let new_id = (!is_left).then(|| ClipId(ctx.alloc()));
+                let new_link = (!is_left).then(|| item.link.map(|l| *links.entry((l, cursor)).or_insert_with(|| ctx.alloc()))).flatten();
+                let mut piece = slice_track_item(&item, cursor, r.start, new_id, new_link);
+                piece.start -= shift_at(cursor);
+                out_items.push(piece);
+            }
+            cursor = cursor.max(r.end());
+            j += 1;
+        }
+        if cursor < item_end {
+            let is_left = cursor == item.start;
+            let new_id = (!is_left).then(|| ClipId(ctx.alloc()));
+            let new_link = (!is_left).then(|| item.link.map(|l| *links.entry((l, cursor)).or_insert_with(|| ctx.alloc()))).flatten();
+            let piece_id = new_id.unwrap_or(item.id);
+            if !is_left {
+                right_edge_rebind.insert(item.id, (piece_id, cursor));
+            }
+            let mut piece = slice_track_item(&item, cursor, item_end, new_id, new_link);
+            piece.start -= shift_at(cursor);
+            out_items.push(piece);
+        }
+    }
+    track.items = out_items;
+
+    // Rebind and shift transitions once, then drop any orphaned by deleted cuts.
+    for tr in &mut track.transitions {
+        if let Some(old_from) = tr.from
+            && let Some(&(new_from, orig_start)) = right_edge_rebind.get(&old_from)
+            && tr.start >= orig_start
+        {
+            tr.from = Some(new_from);
+        }
+        if ripple {
+            let k = ranges.partition_point(|r| r.end() <= tr.start || (tr.end() > r.end() && tr.from.is_none()));
+            tr.start -= prefix[k];
+        }
+    }
+    track.sort();
+    remove_orphan_transitions(track);
+}
+
+/// Remove sorted, disjoint, non-empty `ranges` on targeted (and sync-locked, when `ripple`) tracks
+/// in a single linear pass per track. Returns total duration removed.
+pub fn remove_ranges_batch(seq: &mut Sequence, tracks: &[TrackId], ranges: &[TimeRange], ripple: bool, ctx: &mut EditCtx) -> Tick {
+    let ranges: Vec<TimeRange> = ranges.iter().copied().filter(|r| r.duration > Tick::ZERO).collect();
+    if ranges.is_empty() {
+        return Tick::ZERO;
+    }
+    let mut links: HashMap<(u64, Tick), u64> = HashMap::new();
+    for tr in seq.all_tracks_mut() {
+        if tr.locked || !(tracks.contains(&tr.id) || (ripple && tr.sync_lock)) {
+            continue;
+        }
+        clear_track_ranges_batch(tr, &ranges, ripple, ctx, &mut links);
+    }
+    if ripple {
+        for ct in seq.caption_tracks.iter_mut().filter(|c| !c.locked && c.sync_lock) {
+            for r in ranges.iter().rev() {
+                captions::extract_range(ct, *r);
+            }
+        }
+    }
+    ranges.iter().fold(Tick::ZERO, |acc, r| acc + r.duration)
+}
+
 /// Delete track items (leaving gaps).
 pub fn delete_items(seq: &mut Sequence, items: &[ClipId]) -> usize {
     let mut n = 0;

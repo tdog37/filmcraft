@@ -999,34 +999,20 @@ pub fn merge_ranges(mut r: Vec<TimeRange>) -> Vec<TimeRange> {
     out
 }
 
-/// Ripple-delete every range on every unlocked track (and sync-locked caption tracks), right to
-/// left so earlier ranges keep their positions. Returns the total time removed.
+/// Ripple-delete every range on every unlocked track (and sync-locked caption tracks) in a single
+/// linear pass per track. Returns the total time removed.
 pub fn ripple_delete_ranges(seq: &mut Sequence, ranges: Vec<TimeRange>, ctx: &mut EditCtx) -> Tick {
     let tracks: Vec<TrackId> = seq.all_tracks().filter(|t| !t.locked).map(|t| t.id).collect();
-    let mut total = Tick::ZERO;
-    for r in merge_ranges(ranges).into_iter().rev() {
-        if r.duration <= Tick::ZERO {
-            continue;
-        }
-        crate::extract(seq, &tracks, r, ctx);
-        total += r.duration;
-    }
-    total
+    let merged = merge_ranges(ranges);
+    crate::remove_ranges_batch(seq, &tracks, &merged, true, ctx)
 }
 
-/// Lift every range from every unlocked track: the clips are cut out and the gaps stay, so nothing
-/// after them moves. Returns the total time lifted.
+/// Lift every range from every unlocked track in a single linear pass per track: the clips are cut
+/// out and the gaps stay, so nothing after them moves. Returns the total time lifted.
 pub fn lift_ranges(seq: &mut Sequence, ranges: Vec<TimeRange>, ctx: &mut EditCtx) -> Tick {
     let tracks: Vec<TrackId> = seq.all_tracks().filter(|t| !t.locked).map(|t| t.id).collect();
-    let mut total = Tick::ZERO;
-    for r in merge_ranges(ranges) {
-        if r.duration <= Tick::ZERO {
-            continue;
-        }
-        crate::lift(seq, &tracks, r, ctx);
-        total += r.duration;
-    }
-    total
+    let merged = merge_ranges(ranges);
+    crate::remove_ranges_batch(seq, &tracks, &merged, false, ctx)
 }
 
 /// Rules for Create Captions from a transcript (Premiere's dialog defaults).

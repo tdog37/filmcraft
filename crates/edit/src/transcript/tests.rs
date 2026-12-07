@@ -706,3 +706,48 @@ fn dual_iso_tracks_muted_solo_and_filler_heuristics() {
     let ranges = filler_ranges(&adj, &hits, FrameRate::FPS_24);
     assert_eq!(ranges.len(), 1);
 }
+
+#[test]
+fn batched_ripple_delete_matches_sequential_extract_with_links_and_reverse() {
+    let mut base = seq();
+    let mut v1 = clip(1, 0.0, 10.0, 1.0);
+    v1.link = Some(42);
+    let mut a1 = clip(2, 0.0, 10.0, 1.0);
+    a1.link = Some(42);
+    let mut rev = clip(3, 10.0, 6.0, 2.0);
+    rev.reverse = true;
+    base.video_tracks[0].items.push(v1);
+    base.audio_tracks[0].items.push(a1);
+    base.audio_tracks[0].items.push(rev);
+
+    let ranges = vec![TimeRange::from_bounds(s(1.0), s(2.0)), TimeRange::from_bounds(s(4.0), s(5.5)), TimeRange::from_bounds(s(11.0), s(13.0))];
+
+    let mut batched = base.clone();
+    let mut next_b = 100u64;
+    let no_limit = |_: ItemId| None;
+    let from_zero = |_: ItemId| Tick::ZERO;
+    let mut ctx_b = EditCtx { next_id: &mut next_b, media_duration: &no_limit, media_start: &from_zero, min_duration: R.frame_duration() };
+    let cut_b = ripple_delete_ranges(&mut batched, ranges.clone(), &mut ctx_b);
+
+    let mut sequential = base;
+    let mut next_s = 100u64;
+    let mut ctx_s = EditCtx { next_id: &mut next_s, media_duration: &no_limit, media_start: &from_zero, min_duration: R.frame_duration() };
+    let tracks: Vec<TrackId> = sequential.all_tracks().filter(|t| !t.locked).map(|t| t.id).collect();
+    for r in merge_ranges(ranges).into_iter().rev() {
+        crate::extract(&mut sequential, &tracks, r, &mut ctx_s);
+    }
+
+    assert_eq!(cut_b, s(4.5));
+    batched.check().unwrap();
+    sequential.check().unwrap();
+    let sig = |q: &Sequence| -> Vec<(usize, Tick, Tick, Tick, bool)> {
+        q.all_tracks().enumerate().flat_map(|(ti, tr)| tr.items.iter().map(move |i| (ti, i.start, i.duration, i.source_in, i.reverse))).collect()
+    };
+    assert_eq!(sig(&batched), sig(&sequential));
+    // Linked V1 and A1 pieces stay linked after batched splits
+    assert_eq!(batched.video_tracks[0].items.len(), 3);
+    for k in 0..3 {
+        assert_eq!(batched.video_tracks[0].items[k].link, batched.audio_tracks[0].items[k].link);
+        assert!(batched.video_tracks[0].items[k].link.is_some());
+    }
+}

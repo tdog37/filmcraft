@@ -291,14 +291,27 @@ fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>
         audio_chunk_frames(rate, source_rate, channels).ok_or_else(|| format!("{name}: invalid audio format ({source_rate} Hz, {channels} channels)"))?;
     let mut out: Vec<f32> = Vec::new();
     out.try_reserve_exact(usize::try_from(len).unwrap_or(0)).map_err(|e| format!("{name}: not enough memory for its audio ({e})"))?;
+    let native_downsample = audio_info.map(|a| a.sample_rate).filter(|&r| r > sr && r <= filmcraft_media::MAX_AUDIO_SAMPLE_RATE);
+    let effective_chunk = if native_downsample.is_some() { chunk.saturating_sub(32).max(1) } else { chunk };
     let mut start = 0i64;
     while start < len {
-        let frames = usize::try_from(chunk.min(len - start)).unwrap_or(0);
+        let frames = usize::try_from(effective_chunk.min(len - start)).unwrap_or(0);
         if frames == 0 {
             break;
         }
-        let buf = src.audio(start, frames, sr).map_err(|e| format!("{name}: cannot read its audio: {e}"))?;
-        let mut mixed = filmcraft_speech::downmix(&buf.channels);
+        let mut mixed = if let Some(src_rate) = native_downsample {
+            let ratio = f64::from(src_rate) / f64::from(sr);
+            let pad = ((filmcraft_speech::RESAMPLE_HALF_LOBES as f64) * ratio).ceil() as i64 + 2;
+            let src_start = ((start as f64 * ratio).floor() as i64 - pad).max(0);
+            let src_end = (((start + frames as i64) as f64 * ratio).ceil() as i64 + pad).max(src_start);
+            let src_frames = usize::try_from(src_end - src_start).unwrap_or(0);
+            let buf = src.audio(src_start, src_frames, src_rate).map_err(|e| format!("{name}: cannot read its audio: {e}"))?;
+            let mono = filmcraft_speech::downmix(&buf.channels);
+            filmcraft_speech::resample_window_mono(&mono, src_start, src_rate, start, frames, sr)
+        } else {
+            let buf = src.audio(start, frames, sr).map_err(|e| format!("{name}: cannot read its audio: {e}"))?;
+            filmcraft_speech::downmix(&buf.channels)
+        };
         // Keep exact sample alignment with `start`: pad short reads with silence instead of drifting all later timestamps.
         if mixed.len() < frames {
             mixed.resize(frames, 0.0);
@@ -398,6 +411,12 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let r = a.align(&audio, &mut tr.words);
             tr.normalize();
+            // Re-run speaker diarization on the aligned word boundaries when diarization is
+            // enabled and alignment placed words, so speaker turns land cleanly on true edges.
+            if opts.diarize && r.placed > 0 {
+                let dparams = filmcraft_speech::diarize::Params { max_speakers: opts.max_speakers, ..Default::default() };
+                filmcraft_speech::diarize::diarize(&audio, &mut tr, &dparams);
+            }
             Some(json!({"placed": r.placed, "kept": r.kept, "unknown": r.unknown, "pieces": r.pieces, "failedPieces": r.failed_pieces}))
         }));
         done.push((item, tr));
