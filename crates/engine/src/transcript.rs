@@ -261,8 +261,16 @@ fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>
         return Err(format!("{}: media is offline", project_item.name));
     }
     let name = &project_item.name;
-    // The pending flag is thread-local and may have been left by another media request.
-    let _ = filmcraft_media::pending::take();
+    // Preserve any pending flag left by an earlier media request while isolating this read's deferrals.
+    struct RestorePending(bool);
+    impl Drop for RestorePending {
+        fn drop(&mut self) {
+            if self.0 {
+                filmcraft_media::pending::mark();
+            }
+        }
+    }
+    let _restore_pending = RestorePending(filmcraft_media::pending::take());
     let Some(src) = s.source(item) else {
         if filmcraft_media::pending::take() {
             return Err(format!("{name}: media is still loading"));
@@ -326,6 +334,9 @@ fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>
         }
         out.extend(mixed);
         start = start.saturating_add(frames as i64);
+    }
+    if filmcraft_media::pending::take() {
+        return Err(format!("{name}: media is still loading"));
     }
     Ok(Some(out))
 }
