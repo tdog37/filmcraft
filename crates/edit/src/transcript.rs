@@ -8,7 +8,10 @@
 //!   stereo pair split over two mono tracks) reads once;
 //! - a word belongs to a clip when its midpoint, mapped through the clip's speed, falls inside the
 //!   clip; its timeline bounds are clamped to the clip, so a word cut by an edit is shown cut;
-//! - disabled clips, reversed clips and frame holds contribute no words (they don't play speech).
+//! - disabled clips, reversed clips and frame holds contribute no words (they don't play speech);
+//! - a clip of a subclip reads the transcript of the media item the subclip comes from: track
+//!   items, subclip ranges and transcripts all count in that media's time, so the clip's own
+//!   source range picks the words and no offset applies.
 //!
 //! Text edits turn word ranges into timeline ranges ([`word_range`]) snapped outward to frames, then
 //! reuse the ordinary [`crate::extract`] / [`crate::lift`] edits. Pause and filler-word removal
@@ -30,10 +33,11 @@ pub struct SeqWord {
     /// Sequence time.
     pub start: Tick,
     pub end: Tick,
-    /// The track item it is heard through and that item's media.
+    /// The track item it is heard through, and the media item whose transcript holds the word
+    /// (for a clip of a subclip, the subclip's media item).
     pub clip: ClipId,
     pub item: ItemId,
-    /// Index of the word in the media item's transcript.
+    /// Index of the word in that media item's transcript.
     pub index: usize,
     /// Audio track index (0 = A1).
     pub track: usize,
@@ -72,9 +76,11 @@ fn track_audible(track: &filmcraft_project::Track, any_solo: bool) -> bool {
 }
 
 /// The sequence transcript: words of every transcribed clip on the audible audio tracks, in
-/// sequence time order (see the module docs for the rules).
-pub fn sequence_words(seq: &Sequence, transcripts: &Transcripts) -> Vec<SeqWord> {
-    let mut out = collect_sequence_words(seq, transcripts, None, 0);
+/// sequence time order (see the module docs for the rules). `media_of` names the media item that
+/// holds the transcript of a track item's item (`Project::resolve_media`: a subclip's media item);
+/// an item it can't resolve keeps its own id.
+pub fn sequence_words(seq: &Sequence, transcripts: &Transcripts, media_of: impl Fn(ItemId) -> Option<ItemId>) -> Vec<SeqWord> {
+    let mut out = collect_sequence_words(seq, transcripts, None, &|i| Some(media_of(i).unwrap_or(i)), 0);
     out.sort_by_key(|w| (w.start, w.track));
     capitalise_sentence_starts(&mut out);
     out
@@ -83,7 +89,7 @@ pub fn sequence_words(seq: &Sequence, transcripts: &Transcripts) -> Vec<SeqWord>
 /// Like [`sequence_words`], resolving subclips to their parent media and recursively flattening
 /// nested / multi-camera sequences.
 pub fn sequence_words_in_project(project: &Project, seq: &Sequence) -> Vec<SeqWord> {
-    let mut out = collect_sequence_words(seq, &project.transcripts, Some(project), 0);
+    let mut out = collect_sequence_words(seq, &project.transcripts, Some(project), &|i| project.resolve_media(i).map(|r| r.0), 0);
     out.sort_by_key(|w| (w.start, w.track));
     capitalise_sentence_starts(&mut out);
     out
@@ -122,7 +128,7 @@ fn has_sequence_words_depth(project: &Project, seq: &Sequence, depth: usize) -> 
             } else if let Some(nested) = project.sequence(it.item)
                 && has_sequence_words_depth(project, nested, depth + 1)
             {
-                let nested_words = collect_sequence_words(nested, &project.transcripts, Some(project), depth + 1);
+                let nested_words = collect_sequence_words(nested, &project.transcripts, Some(project), &|i| project.resolve_media(i).map(|r| r.0), depth + 1);
                 let to_tl = |m: Tick| it.start + ticks((m - it.source_in).0 as f64 / it.speed);
                 if nested_words.iter().any(|w| {
                     let (a, b) = (to_tl(w.start), to_tl(w.end.max(w.start)));
@@ -137,7 +143,15 @@ fn has_sequence_words_depth(project: &Project, seq: &Sequence, depth: usize) -> 
     false
 }
 
-fn collect_sequence_words(seq: &Sequence, transcripts: &Transcripts, project: Option<&Project>, depth: usize) -> Vec<SeqWord> {
+/// `media_of` names the media item whose transcript a track item reads, `None` for one that plays
+/// no media of its own (a nested sequence, read through `project`).
+fn collect_sequence_words(
+    seq: &Sequence,
+    transcripts: &Transcripts,
+    project: Option<&Project>,
+    media_of: &dyn Fn(ItemId) -> Option<ItemId>,
+    depth: usize,
+) -> Vec<SeqWord> {
     let mut out: Vec<SeqWord> = Vec::new();
     let any_solo = seq.audio_tracks.iter().any(|t| t.solo);
     // Deduplicate only duplicate/split-mono tracks of the SAME media item so multi-mic / dual-ISO
@@ -152,11 +166,7 @@ fn collect_sequence_words(seq: &Sequence, transcripts: &Transcripts, project: Op
             if !clip_playable(it) {
                 continue;
             }
-            let resolved_media = match project {
-                Some(proj) => proj.resolve_media(it.item).map(|(root, _, _)| root),
-                None => Some(it.item),
-            };
-            if let Some(media_id) = resolved_media {
+            if let Some(media_id) = media_of(it.item) {
                 let Some(tr) = transcripts.get(&media_id) else { continue };
                 mine.entry(media_id).or_default().push(it.range());
                 let cov = claimed.get(&media_id);
@@ -187,7 +197,7 @@ fn collect_sequence_words(seq: &Sequence, transcripts: &Transcripts, project: Op
                 && let Some(proj) = project
                 && let Some(nested) = proj.sequence(it.item)
             {
-                let nested_words = collect_sequence_words(nested, transcripts, Some(proj), depth + 1);
+                let nested_words = collect_sequence_words(nested, transcripts, Some(proj), media_of, depth + 1);
                 let speed = it.speed;
                 let to_tl = |m: Tick| it.start + ticks((m - it.source_in).0 as f64 / speed);
                 for nw in nested_words {

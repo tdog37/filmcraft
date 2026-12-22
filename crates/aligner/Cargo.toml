@@ -1,0 +1,20 @@
+[package]
+name = "filmcraft-aligner"
+description = "Forced alignment: times the words of a transcript against the audio with a Kaldi-format acoustic model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-asr = { workspace = true }
+filmcraft-project = { workspace = true }
+filmcraft-time = { workspace = true }
+rayon = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27"
