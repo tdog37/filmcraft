@@ -12,9 +12,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use filmcraft_project::Word;
-use filmcraft_aligner::{Aligner, features::Mfcc};
 use craft_asr::transcribe::seconds_tick;
+use filmcraft_aligner::{Aligner, features::Mfcc};
+use filmcraft_project::Word;
 use serde_json::{Value, json};
 
 fn wav(path: &str) -> Vec<f32> {

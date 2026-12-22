@@ -89,9 +89,14 @@ pub fn is_combining_mark(c: char) -> bool {
 /// Lower-case `s` and trim punctuation and symbols from both ends (apostrophes inside a word and
 /// trailing combining marks stay: `"Don't!"` → `"don't"`, `"café"` NFD stays `"café"`).
 pub fn normalize_word(s: &str) -> String {
+    trim_word(s).to_lowercase()
+}
+
+/// `s` without the punctuation and symbols at both ends (an accent written as a combining mark
+/// belongs to its letter, so it stays).
+pub fn trim_word(s: &str) -> &str {
     let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let s = s.trim_end_matches(|c: char| !c.is_alphanumeric() && !is_combining_mark(c));
-    s.to_lowercase()
+    s.trim_end_matches(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
 }
 
 /// Sanitize and truncate a speaker name to [`MAX_SPEAKER_NAME_BYTES`] on a UTF-8 boundary,

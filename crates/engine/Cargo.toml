@@ -26,7 +26,7 @@ filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }
 filmcraft-frame = { workspace = true }
 filmcraft-media = { workspace = true }
-craft-media = { workspace = true, features = ["mxf"] }
+craft-media = { workspace = true, features = ["mxf", "serde"] }
 filmcraft-codecs = { workspace = true }
 filmcraft-project = { workspace = true }
 filmcraft-aligner = { workspace = true }
@@ -48,6 +48,10 @@ log = { workspace = true }
 roxmltree = { workspace = true }
 chrono = { workspace = true }
 craft-docpath = { workspace = true }
+craft-docx = { workspace = true }
+craft-wordmodel = { workspace = true }
+craft-xml = { workspace = true }
+craft-zip = { workspace = true }
 web-time = "1"
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 
@@ -55,9 +59,12 @@ image = { version = "0.25", default-features = false, features = ["png", "gif"] 
 dirs = "7"
 
 [dev-dependencies]
+filmcraft-aligner = { workspace = true, features = ["test-util"] }
 filmcraft-testkit = { workspace = true }
 tempfile = "3"
 filmcraft-audio-dsp = { workspace = true, features = ["test-util"] }
 rayon = { workspace = true }
 filmcraft-dng = { workspace = true, features = ["writer"] }
 filmcraft-isobmff = { workspace = true }
+# Matroska files with a Dolby Vision configuration for the Dolby Vision tests
+filmcraft-matroska = { workspace = true }

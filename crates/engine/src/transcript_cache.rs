@@ -9,7 +9,7 @@
 //! - **Key.** An entry is found by the file's identity ([`MediaIdentity`]: size and content
 //!   fingerprint, read from the file when transcribing), the item's duration, the model id and the
 //!   recognition options (requested language or auto-detect, speaker labelling and its speaker
-//!   limit). The whole key is stored in the entry and compared on read, so a different model,
+//!   limit), and the forced aligner that re-timed the words, if one did. The whole key is stored in the entry and compared on read, so a different model,
 //!   language or option never reuses an entry, even if two keys share a file name.
 //! - **What is stored.** Only a transcript of the file's own audio: not one made from a proxy, from
 //!   the offline slate's silence, or from a read the host deferred while still fetching the file.
@@ -53,6 +53,10 @@ pub struct Key {
     pub diarize: bool,
     /// The speaker limit (0 when speakers were not labelled, since it changes nothing then).
     pub max_speakers: usize,
+    /// The forced aligner that re-timed the words (its folder and model files); `None` = the
+    /// recogniser's own times. Left out when there is none, so those entries keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aligner: Option<String>,
 }
 
 #[derive(Serialize)]

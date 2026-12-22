@@ -5,14 +5,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
-use filmcraft_edit::transcript::{Pause, SearchOptions, SeqWord, find_fillers_for_language, paragraphs, pauses, search_with};
+use filmcraft_edit::transcript::{Pause, SearchOptions, SeqWord, WordLookup, find_fillers_for_language, paragraphs, pauses, search_with};
 use filmcraft_engine::Session;
 use filmcraft_project::{ClipId, ItemId, Project, Sequence, Transcript};
 use filmcraft_time::{Tick, TimeRange};
 
 #[derive(Default)]
 pub(crate) struct Content {
-    pub words: Vec<SeqWord>,
     pub paragraphs: Vec<Range<usize>>,
     /// Filler words and phrases, as word ranges.
     pub fillers: Vec<Range<usize>>,
@@ -22,6 +21,18 @@ pub(crate) struct Content {
     pub speakers: Vec<String>,
     /// The single source media item backing all words, if there is only one.
     pub one_item: Option<ItemId>,
+    word_lookup: WordLookup,
+}
+
+impl Content {
+    pub fn words(&self) -> &[SeqWord] {
+        self.word_lookup.words()
+    }
+
+    /// The word being spoken at `t`, as [`filmcraft_edit::transcript::word_at`] finds it.
+    pub fn word_at(&self, t: Tick) -> Option<usize> {
+        self.word_lookup.word_at(t)
+    }
 }
 
 /// What a search found: the matches, and whether word `i` is in one.
@@ -210,7 +221,7 @@ impl TranscriptCache {
             View::Source(item) => Some(item),
             View::Sequence => words.first().map(|w| w.item).filter(|&first| words.iter().all(|w| w.item == first)),
         };
-        self.content = Arc::new(Content { words, paragraphs, fillers, filler, speakers, one_item });
+        self.content = Arc::new(Content { paragraphs, fillers, filler, speakers, one_item, word_lookup: WordLookup::new(words) });
         self.project = project;
         self.view = view_id;
         self.key = Some(next_key);
@@ -222,11 +233,11 @@ impl TranscriptCache {
     /// The search results in the content last asked for.
     pub fn hits(&mut self, query: &str, options: SearchOptions) -> Arc<Hits> {
         if self.query.as_ref().is_none_or(|(q, o)| q != query || *o != options) {
-            let mut flags = vec![false; self.content.words.len()];
+            let mut flags = vec![false; self.content.words().len()];
             // Search ranges can overlap. Mark their union in linear time rather than checking
             // every match for every word on every redraw.
             let mut marked = 0;
-            let ranges = search_with(&self.content.words, query, options);
+            let ranges = search_with(self.content.words(), query, options);
             for hit in &ranges {
                 let start = hit.start.max(marked);
                 if let Some(slice) = flags.get_mut(start..hit.end) {
@@ -243,7 +254,7 @@ impl TranscriptCache {
     /// The pauses of at least `min` in the content last asked for.
     pub fn pauses(&mut self, min: Tick) -> Arc<Vec<Pause>> {
         if self.pause_min != Some(min) {
-            self.pauses = Arc::new(pauses(&self.content.words, min));
+            self.pauses = Arc::new(pauses(self.content.words(), min));
             self.pause_min = Some(min);
         }
         self.pauses.clone()
@@ -260,26 +271,36 @@ mod tests {
         let mut s = Session::default();
         s.execute("file.openDemoProject", json!({})).unwrap();
         let clip = s.active_sequence().unwrap().audio_tracks[0].items[0].clone();
-        let transcript = |middle: &str| {
+        let transcript = |middle: &str, middle_end: i64| {
             json!({"words": [
             {"text": "hello", "start": clip.source_in.0, "end": clip.source_in.0 + 100},
-            {"text": middle, "start": clip.source_in.0 + 100, "end": clip.source_in.0 + 200},
+            {"text": middle, "start": clip.source_in.0 + 100, "end": clip.source_in.0 + middle_end},
             {"text": "hello", "start": clip.source_in.0 + 200, "end": clip.source_in.0 + 300}]})
         };
-        s.execute("transcript.set", json!({"item": clip.item.0, "transcript": transcript("hello")})).unwrap();
+        s.execute("transcript.set", json!({"item": clip.item.0, "transcript": transcript("hello", 200)})).unwrap();
         let mut cache = TranscriptCache::default();
         let first = cache.view_content(&s, View::Sequence);
         assert_eq!(cache.hits("hello hello", SearchOptions::default()).flags, &[true, true, true]);
         assert_eq!(cache.hits("missing", SearchOptions::default()).flags, &[false, false, false]);
-        s.set_playhead(Tick(150));
+        let before_edit_end = first.words()[1].end;
+        let during_word = first.words()[1].start + Tick(50);
+        s.set_playhead(during_word);
         assert!(Arc::ptr_eq(&first, &cache.view_content(&s, View::Sequence)));
-        s.execute("transcript.set", json!({"item": clip.item.0, "transcript": transcript("world")})).unwrap();
-        assert_eq!(cache.view_content(&s, View::Sequence).words[1].text, "world");
+        assert_eq!(first.word_at(during_word), Some(1));
+        assert_eq!(first.word_at(before_edit_end), Some(2));
+        s.execute("transcript.set", json!({"item": clip.item.0, "transcript": transcript("world", 140)})).unwrap();
+        let edited = cache.view_content(&s, View::Sequence);
+        assert!(!Arc::ptr_eq(&first, &edited));
+        assert_eq!(edited.words()[1].text, "world");
+        assert_eq!(edited.word_at(during_word), None);
+        assert_eq!(edited.word_at(before_edit_end), Some(2));
         assert_eq!(cache.hits("hello hello", SearchOptions::default()).flags, &[false, false, false]);
         s.undo();
-        assert_eq!(cache.view_content(&s, View::Sequence).words[1].text, "hello");
+        let undone = cache.view_content(&s, View::Sequence);
+        assert_eq!(undone.words()[1].text, "hello");
+        assert_eq!(undone.word_at(during_word), Some(1));
         s.execute("file.openDemoProject", json!({"force": true})).unwrap();
-        assert!(cache.view_content(&s, View::Sequence).words.is_empty());
+        assert!(cache.view_content(&s, View::Sequence).words().is_empty());
         assert!(cache.hits("hello", SearchOptions::default()).flags.is_empty());
     }
 
@@ -292,7 +313,7 @@ mod tests {
         s.state.active_sequence = None;
         let empty = cache.view_content(&s, View::Sequence);
         assert!(!Arc::ptr_eq(&first, &empty));
-        assert!(empty.words.is_empty());
+        assert!(empty.words().is_empty());
     }
 
     #[test]
@@ -312,8 +333,8 @@ mod tests {
         .unwrap();
         let mut cache = TranscriptCache::default();
         let source = cache.view_content(&s, View::Source(clip.item));
-        assert_eq!(source.words.len(), 3);
-        assert_eq!(source.words[2].start, Tick(sec(2.0)), "media time");
+        assert_eq!(source.words().len(), 3);
+        assert_eq!(source.words()[2].start, Tick(sec(2.0)), "media time");
         assert_eq!(source.fillers, vec![1..2]);
         assert_eq!(source.filler, [false, true, false]);
         assert_eq!(source.speakers, ["Host", "Guest"]);
@@ -351,7 +372,7 @@ mod tests {
         .unwrap();
         let mut cache = TranscriptCache::default();
         let before = cache.view_content(&s, View::Sequence);
-        assert_eq!(before.words.len(), 2);
+        assert_eq!(before.words().len(), 2);
         // Selecting words sets mark_in / mark_out on the sequence, creating a new Arc<Project>,
         // but must NOT rebuild the transcript content or invalidate cached hits.
         s.execute("transcript.select", json!({"from": 0, "to": 1})).unwrap();
@@ -364,6 +385,6 @@ mod tests {
         Arc::make_mut(&mut s.project).sequence_mut(seq_id).unwrap().audio_tracks[0].muted = true;
         let after_mute = cache.view_content(&s, View::Sequence);
         assert!(!Arc::ptr_eq(&before, &after_mute));
-        assert!(after_mute.words.is_empty());
+        assert!(after_mute.words().is_empty());
     }
 }

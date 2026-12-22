@@ -316,13 +316,73 @@ impl Coverage {
 /// Index of the word being spoken at `t` (the last word starting at or before `t` whose end is
 /// after `t`, including an overlapping word from another audio track).
 pub fn word_at(words: &[SeqWord], t: Tick) -> Option<usize> {
-    let i = words.partition_point(|w| w.start <= t).checked_sub(1)?;
-    if t < words[i].end {
-        return Some(i);
+    let n = words.partition_point(|w| w.start <= t);
+    words[..n].iter().rposition(|w| t < w.end)
+}
+
+/// The sequence words and an index for repeated playhead lookups while they are unchanged.
+#[derive(Default)]
+pub struct WordLookup {
+    words: Vec<SeqWord>,
+    max_ends: Vec<Tick>,
+}
+
+impl WordLookup {
+    /// Takes words in sequence order (nondecreasing start time), as returned by [`sequence_words`].
+    pub fn new(words: Vec<SeqWord>) -> Self {
+        // Leaves are word ends, padded to a power of two. Each parent holds the maximum end of
+        // its children, so an entire earlier range can be ruled out with one comparison.
+        let leaves = words.len().next_power_of_two();
+        let mut max_ends = vec![Tick(i64::MIN); 2 * leaves];
+        for (leaf, word) in max_ends[leaves..].iter_mut().zip(&words) {
+            *leaf = word.end;
+        }
+        for i in (1..leaves).rev() {
+            max_ends[i] = max_ends[2 * i].max(max_ends[2 * i + 1]);
+        }
+        Self { words, max_ends }
     }
-    // Check earlier words that may overlap from another track (bounded scan for O(1) typical cost).
-    let lo = i.saturating_sub(64);
-    (lo..i).rev().find(|&j| t < words[j].end)
+
+    pub fn words(&self) -> &[SeqWord] {
+        &self.words
+    }
+
+    /// Like [`word_at`], but checks only logarithmically many starts and ranges, even on overlap.
+    pub fn word_at(&self, t: Tick) -> Option<usize> {
+        self.word_at_with_probe(t, || {})
+    }
+
+    // The probe lets unit tests count inspected boundaries; optimized builds inline the no-op.
+    fn word_at_with_probe(&self, t: Tick, mut probe: impl FnMut()) -> Option<usize> {
+        let first_future = self.words.partition_point(|word| {
+            probe();
+            word.start <= t
+        });
+        let leaves = self.max_ends.len() / 2;
+        let mut node = leaves + first_future.checked_sub(1)?;
+        let mut still_playing = |i: usize| {
+            probe();
+            t < self.max_ends[i]
+        };
+        if still_playing(node) {
+            return Some(node - leaves);
+        }
+        // Ascending from the latest eligible leaf visits its earlier siblings from nearest to
+        // farthest. No sibling on the right can qualify: it starts after the playhead.
+        while node > 1 {
+            if node & 1 != 0 && still_playing(node - 1) {
+                node -= 1;
+                // This range contains a match. Descend right first to find the last active word.
+                while node < leaves {
+                    let right = 2 * node + 1;
+                    node = if still_playing(right) { right } else { right - 1 };
+                }
+                return Some(node - leaves);
+            }
+            node /= 2;
+        }
+        None
+    }
 }
 
 /// Paragraphs (Text panel segments): runs of words split where the speaker changes or at a pause

@@ -26,8 +26,8 @@ pub mod decode;
 pub mod features;
 pub mod kaldi;
 pub mod lexicon;
-#[cfg(test)]
-mod toy;
+#[cfg(any(test, feature = "test-util"))]
+pub mod toy;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

@@ -6,10 +6,10 @@
 //! | Id | Premiere command | Default key (scope) |
 //! |---|---|---|
 //! | `window.maximizeFrame` / `window.maximizeFrameUnderCursor` | Maximize or Restore Active Frame / Frame Under Cursor | Shift+` / ` |
-//! | `window.toggleFullScreen` | Toggle Full Screen | Ctrl+` |
+//! | `window.toggleFullScreen` | Toggle Full Screen (the whole window) | |
 //! | `view.monitorFullScreen` | Full Screen on a Monitor (asks which connected display) | |
 //! | `view.restoreProgramMonitor` | Restore Program Monitor to its docked position | |
-//! | `view.fullScreenProgram` | Full Screen Program Monitor | |
+//! | `view.fullScreenProgram` | Full Screen Program Monitor (the picture alone; Esc leaves it) | Ctrl+` |
 //! | `window.nextPanel` / `window.prevPanel` | Select Next / Previous Panel | Ctrl+Shift+. / Ctrl+Shift+, |
 //! | `window.toggleMonitorFocus` | Toggle Source/Program Monitor Focus | |
 //! | `window.openSearch` / `panel.selectFindBox` | Open Search / Select Find Box | Cmd+Shift+F / Shift+F |
@@ -60,10 +60,9 @@ macro_rules! uic {
 pub const COMMANDS: &[UiCommand] = &[
     uic!("window.maximizeFrame", "Maximize or Restore Active Frame", [], Some("Shift+`")),
     uic!("window.maximizeFrameUnderCursor", "Maximize or Restore Frame Under Cursor", [], Some("`")),
-    uic!("window.toggleFullScreen", "Toggle Full Screen", [], Some("Ctrl+`")),
+    uic!("window.toggleFullScreen", "Toggle Full Screen", ["View"], None),
     uic!("view.monitorFullScreen", "Full Screen on Monitor", ["View"], None),
     uic!("view.restoreProgramMonitor", "Restore Program Monitor", ["View"], None),
-    uic!("view.fullScreenProgram", "Full Screen Program Monitor", [], None),
     uic!("window.nextPanel", "Select Next Panel", [], Some("Ctrl+Shift+.")),
     uic!("window.prevPanel", "Select Previous Panel", [], Some("Ctrl+Shift+,")),
     uic!("window.toggleMonitorFocus", "Toggle Source/Program Monitor Focus", [], None),
@@ -108,6 +107,7 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("projectPanel.markOut", "Mark Out (Hover Scrub)", [], None),
     uic!("projectPanel.rename", "Rename", [], None),
     uic!("projectPanel.openBin", "Open Bin", [], None),
+    uic!("projectPanel.queueBin", "Send Bin to Export Queue", [], None),
     uic!("projectPanel.up", "Up One Level", [], None),
     uic!("projectPanel.closeBinTab", "Close Bin", [], None),
     uic!("projectPanel.metadataDisplay", "Metadata Display…", [], None),
@@ -144,14 +144,17 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("graphics.beginTextEditing", "Begin Text Editing for a Graphic Layer", [], Some("Cmd+Alt+'")),
     uic!("help.filmcraftHelp", "FilmCraft Help…", ["Help"], Some("F1")),
     uic!("app.quit", "Quit FilmCraft", [], Some("Cmd+Q")),
+    // Last: on a key two commands share, the first one listed runs. A shortcut set saved while Ctrl+` was Toggle Full
+    // Screen's may have given the key to another command, which keeps it.
+    uic!("view.fullScreenProgram", "Full Screen Program Monitor", ["View"], Some("Ctrl+`")),
 ];
 
 /// FilmCraft's documentation (Help ▸ FilmCraft Help…, F1).
 pub const HELP_URL: &str = "https://github.com/storytold/filmcraft/tree/main/docs";
 
-const HEIGHT_STEP: f32 = 12.0;
-const MIN_TRACK_H: f32 = 24.0;
-const MAX_TRACK_H: f32 = 240.0;
+pub(super) const HEIGHT_STEP: f32 = 12.0;
+pub(crate) const MIN_TRACK_H: f32 = 24.0;
+pub(crate) const MAX_TRACK_H: f32 = 240.0;
 
 /// Run a keyboard UI command; None when `id` is not one of them.
 pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
@@ -926,7 +929,7 @@ fn selected_transcript_text(app: &mut FilmcraftApp) -> Option<String> {
     let view = crate::panels::transcript::view(app)?;
     let (a, b) = crate::panels::transcript::selection(app).map(|(a, b)| (a.min(b), a.max(b)))?;
     let content = app.transcript_cache.view_content(&app.session, view);
-    let text: Vec<&str> = content.words.get(a..=b)?.iter().map(|w| w.text.as_str()).collect();
+    let text: Vec<&str> = content.words().get(a..=b)?.iter().map(|w| w.text.as_str()).collect();
     Some(text.join(" "))
 }
 
@@ -957,7 +960,7 @@ pub(crate) fn text_panel(app: &mut FilmcraftApp, op: &str) -> Result<Value, Stri
     use crate::panels::transcript_cache::View;
     let view = crate::panels::transcript::view(app).ok_or(tl!("no clip is open in the Source monitor"))?;
     let content = app.transcript_cache.view_content(&app.session, view);
-    let words = &content.words;
+    let words = content.words();
     if words.is_empty() {
         return Err(if view == View::Sequence { tl!("the sequence has no transcript") } else { tl!("the clip has no transcript") }.into());
     }
@@ -970,7 +973,7 @@ pub(crate) fn text_panel(app: &mut FilmcraftApp, op: &str) -> Result<Value, Stri
     // a selection left over from a longer transcript (e.g. after `transcript.extract` over the control channel) counts as none, as when drawing
     let playhead = if view == View::Sequence { app.session.playhead() } else { app.session.state.source_playhead };
     let (anchor, cur) = crate::panels::transcript::selection(app).filter(|(a, b)| *a < n && *b < n).unwrap_or_else(|| {
-        let i = filmcraft_edit::transcript::word_at(words, playhead).unwrap_or(0);
+        let i = content.word_at(playhead).unwrap_or(0);
         (i, i)
     });
     let line = |i: usize, d: i64| -> usize {

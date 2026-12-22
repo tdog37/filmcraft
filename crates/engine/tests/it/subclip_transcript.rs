@@ -95,7 +95,8 @@ fn a_subclip_clip_shows_the_media_words_inside_its_range_at_sequence_times() {
         assert_eq!(w["clip"], clip.id.0);
     }
     // A shown word maps back to the media word with its text that starts there (a start clamped
-    // to the clip maps to the clip's first media frame).
+    // to the clip maps to the clip's first media frame). A sentence start reads with a capital in
+    // the sequence that the media word may not have.
     let matched: Vec<usize> = words
         .iter()
         .map(|w| {
@@ -103,7 +104,7 @@ fn a_subclip_clip_shows_the_media_words_inside_its_range_at_sequence_times() {
             let media_start = clip.source_in + (start - clip.start);
             media_words
                 .iter()
-                .position(|m| m.text == w["text"].as_str().unwrap() && m.start.max(clip.source_in) == media_start)
+                .position(|m| m.text.eq_ignore_ascii_case(w["text"].as_str().unwrap()) && m.start.max(clip.source_in) == media_start)
                 .expect("a shown word is a media word")
         })
         .collect();
@@ -128,7 +129,7 @@ fn every_clip_of_a_subclip_reads_the_same_media_words() {
     assert_eq!((clips[0].source_in, clips[0].duration), (clips[1].source_in, clips[1].duration), "both clips play the same media");
     let words = inspect_words(&mut x.s);
     let texts =
-        |clip: &TrackItem| -> Vec<String> { words.iter().filter(|w| w["clip"] == clip.id.0).map(|w| w["text"].as_str().unwrap().to_string()).collect() };
+        |clip: &TrackItem| -> Vec<String> { words.iter().filter(|w| w["clip"] == clip.id.0).map(|w| w["text"].as_str().unwrap().to_lowercase()).collect() };
     assert!(!texts(&first).is_empty());
     assert_eq!(texts(&clips[0]), texts(&clips[1]), "both clips of the subclip show the same words");
     let starts = |clip: &TrackItem| -> Vec<Tick> { words.iter().filter(|w| w["clip"] == clip.id.0).map(|w| tick(&w["start"]) - clip.start).collect() };

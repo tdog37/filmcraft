@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The toy model and its audio, for the tests of crates that use the aligner.
+test-util = []
+
 [dependencies]
 craft-asr = { workspace = true }
 filmcraft-project = { workspace = true }

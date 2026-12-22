@@ -245,7 +245,7 @@ fn session_saying(words: &[(&str, f64, f64)]) -> Session {
         t.words.push(w);
     }
     t.normalize();
-    s.transcriber = Some(Arc::new(FixedTranscriber { transcript: t, id: "fixed".into() }));
+    s.transcriber = Some(Arc::new(FixedTranscriber { transcript: crate::transcript::to_asr(t), id: "fixed".into() }));
     s.execute("transcript.generate", json!({"items": [item.0]})).unwrap();
     s
 }

@@ -919,7 +919,7 @@ impl Shown {
     }
     /// The words `from..=to` as one text, or `None` when there are no such words.
     fn text_of(&self, from: usize, to: usize) -> Option<String> {
-        self.content.words.get(from..=to).map(|words| words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "))
+        self.content.words().get(from..=to).map(|words| words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "))
     }
     /// Whether the correction `e` is still over the paragraph it was opened on, reading what it
     /// read then.
@@ -969,7 +969,7 @@ struct Asked {
 fn shown(app: &mut FilmcraftApp, st: &mut TranscriptUi, item: Option<ItemId>) -> Option<Shown> {
     let view = item.map_or(View::Sequence, View::Source);
     let content = app.transcript_cache.view_content(&app.session, view);
-    let words = &content.words;
+    let words = content.words();
     if words.is_empty() {
         return None;
     }
@@ -1055,19 +1055,26 @@ fn body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, st: &mut Transcri
         st.moving = None;
         st.shown = Some(showing);
     }
-    // Transcribe without the speech model asked to download it (G19): the notice stands above the
-    // transcript, in place of the invitation to transcribe while there is none.
+    // A transcription running in the background, or Transcribe without the speech model asking to
+    // download it (G19): the notice stands above the transcript, in place of the invitation to
+    // transcribe while there is none.
     let mut rect = rect;
-    if app.ui.speech_download.is_some() {
-        use craft::ui::contract::{Pad, ShowContainer as _};
+    let running = filmcraft_engine::transcript::running_job(&app.session);
+    if running.is_some() || app.ui.speech_download.is_some() {
+        use craft::ui::contract::{Gap, Pad, ShowContainer as _};
         use craft::ui::layout_components::Stack;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("transcript-speech-download"));
-        Stack::new().pad(Pad::Regular).fill_width().show(&mut child, |ui, _| crate::panels::speech_model::show(app, ui));
+        Stack::new().pad(Pad::Regular).fill_width().gap(Gap::Item).show(&mut child, |ui, _| {
+            if let Some(id) = running {
+                super::text::transcript::transcribing(app, ui, id);
+            }
+            crate::panels::speech_model::show(app, ui);
+        });
         rect.min.y = child.cursor().min.y.min(rect.max.y);
     }
     let Some(cx) = shown(app, st, item) else {
         clear_interaction(app, st);
-        if app.ui.speech_download.is_none() {
+        if running.is_none() && app.ui.speech_download.is_none() {
             empty_state(app, ui, rect, item, out);
         }
         return;
@@ -1082,7 +1089,7 @@ fn body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, st: &mut Transcri
     export_menu(ui, bar, &cx, out);
     options_menu(app, ui, bar, st, &cx, out);
     if st.filter != Filter::Text || !cx.query.trim().is_empty() {
-        top = results_bar(app, ui, Rect::from_min_size(pos2(bar.min.x, top), vec2(bar.width(), 24.0)), st, &cx, out);
+        top = results_bar(ui, Rect::from_min_size(pos2(bar.min.x, top), vec2(bar.width(), 24.0)), st, &cx, out);
     }
     let list = Rect::from_min_max(pos2(rect.min.x + 6.0, top + 2.0), pos2(rect.max.x - 6.0, (rect.max.y - 2.0).max(top + 2.0)));
     paragraphs(app, ui, list, st, &cx, out);
@@ -1102,7 +1109,7 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect, st: &mut Transc
     if let Some(key) = crate::panels::keyboard::find_key(PanelKind::Text) {
         search = search.doc_key(key);
     }
-    search.show(&mut child);
+    let sresp = search.show(&mut child).response;
     if app.ui.transcript_search != before {
         // typing searches (text typed over with as much text too): the results bar lists what was found
         st.result = 0;
@@ -1131,12 +1138,12 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect, st: &mut Transc
             }
         }
     });
-    tools(app, ui, bar, fr.max.x + 8.0, st, cx, out)
+    tools(ui, bar, fr.max.x + 8.0, st, cx, out)
 }
 
 /// The tool buttons, from `x` on the toolbar's row, or on a row of their own when the panel is
 /// narrow; returns where the row under them starts.
-fn tools(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect, x: f32, st: &TranscriptUi, cx: &Shown, out: &mut Asked) -> f32 {
+fn tools(ui: &mut egui::Ui, bar: Rect, x: f32, st: &TranscriptUi, cx: &Shown, out: &mut Asked) -> f32 {
     let span = cx.span();
     let any = span.is_some();
     let split_at = span.map(|s| s.0).filter(|a| !cx.content.paragraphs.iter().any(|p| p.start == *a));
@@ -1154,6 +1161,7 @@ fn tools(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect, x: f32, st: &Tran
         tools.push((Icon::Extract, "text.transcript.extract", tl!("Extract selected text"), any));
         tools.push((Icon::Pause, "text.transcript.removePauses", tl!("Remove Pauses"), true));
         tools.push((Icon::Captions, "text.transcript.createCaptions", tl!("Create captions"), true));
+        tools.push((Icon::Export, "text.transcript.export", tl!("Export Transcript…"), true));
     }
     let (mut x, mut y, mut end, mut bottom) = (x, bar.min.y, bar.max.x - 56.0, bar.max.y);
     if x + tools.len() as f32 * 28.0 > end {
@@ -1200,6 +1208,7 @@ fn tool(id: &str, st: &TranscriptUi, cx: &Shown, split_at: Option<usize>, out: &
             let keep = pause_keep_seconds(st.min_pause);
             out.actions.push(("transcript.removePauses".into(), json!({"minSeconds": st.min_pause, "keepSeconds": keep, "mode": cx.mode})));
         }
+        "text.transcript.export" => out.actions.push(("transcript.export".into(), json!({}))),
         _ => out.actions.push(("transcript.createCaptions".into(), json!({}))),
     }
 }
@@ -1361,7 +1370,7 @@ impl Row {
 }
 
 /// What the filter found and what to do with it; returns where the row under it starts.
-fn results_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, rb: Rect, st: &mut TranscriptUi, cx: &Shown, out: &mut Asked) -> f32 {
+fn results_bar(ui: &mut egui::Ui, rb: Rect, st: &mut TranscriptUi, cx: &Shown, out: &mut Asked) -> f32 {
     let mut row = Row { rb, x: rb.min.x };
     match st.filter {
         Filter::Text => {
@@ -1375,7 +1384,7 @@ fn results_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, rb: Rect, st: &mut Tra
         _ => {}
     }
     if !matches!(st.filter, Filter::Speakers | Filter::Sections) && cx.item.is_none() {
-        delete_buttons(app, ui, &mut row, st, cx, out);
+        delete_buttons(ui, &mut row, st, cx, out);
     }
     result_steps(ui, rb, st, cx, out);
     let mut top = rb.max.y + 4.0;
@@ -1409,7 +1418,7 @@ fn speaker_filter(ui: &mut egui::Ui, rb: Rect, st: &mut TranscriptUi, cx: &Shown
 }
 
 /// Delete the current result, delete them all, and whether a delete extracts or lifts.
-fn delete_buttons(app: &mut FilmcraftApp, ui: &mut egui::Ui, row: &mut Row, st: &mut TranscriptUi, cx: &Shown, out: &mut Asked) {
+fn delete_buttons(ui: &mut egui::Ui, row: &mut Row, st: &mut TranscriptUi, cx: &Shown, out: &mut Asked) {
     let has = cx.current.is_some();
     let keep = pause_keep_seconds(st.min_pause);
     if let Some(r) = row.next(62.0)
@@ -1452,7 +1461,8 @@ fn step_result(st: &mut TranscriptUi, cx: &Shown, out: &mut Asked, step: i64) {
     st.result = (st.result as i64 + step).rem_euclid(cx.results.len() as i64) as usize;
     if let Some(&(i, _)) = cx.results.get(st.result) {
         st.scroll_to = Some(i);
-        let at = if st.filter == Filter::Pauses { cx.pauses.get(st.result).map_or(cx.content.words[i].end, |p| p.start) } else { cx.content.words[i].start };
+        let at =
+            if st.filter == Filter::Pauses { cx.pauses.get(st.result).map_or(cx.content.words()[i].end, |p| p.start) } else { cx.content.words()[i].start };
         out.actions.push(cx.go(at));
         if let Some(x) = cx.sections.get(st.result).filter(|_| st.filter == Filter::Sections) {
             select_section(cx, x, out);
@@ -1609,7 +1619,7 @@ fn markers_of(app: &FilmcraftApp, item: Option<ItemId>) -> Vec<Marker> {
 
 /// The markers of what is shown, sections included.
 fn marks(app: &FilmcraftApp, cx: &Shown, t: &Tokens) -> Vec<Mark> {
-    let words = &cx.content.words;
+    let words = cx.content.words();
     let mut out: Vec<Mark> = cx
         .markers
         .iter()
@@ -1636,12 +1646,12 @@ fn select_section(cx: &Shown, x: &Section, out: &mut Asked) {
 const DRAW_MARGIN: f32 = 240.0;
 
 fn lay(app: &FilmcraftApp, ui: &egui::Ui, list: Rect, st: &mut TranscriptUi, cx: &Shown) -> Lay {
-    let words = &cx.content.words;
+    let words = cx.content.words();
     let (ph, rate, df) = match cx.item.and_then(|i| filmcraft_engine::clip_ops::source_view(&app.session, i)) {
         Some(v) => (app.session.state.source_playhead, v.rate, false),
         None => (app.session.playhead(), app.session.sequence_rate(), app.session.active_sequence().is_some_and(|q| q.settings.drop_frame)),
     };
-    let current = word_at(words, ph);
+    let current = cx.content.word_at(ph);
     let follow = st.auto_scroll && current != st.last_current && st.editing.is_none() && st.drag_anchor.is_none() && st.moving.is_none();
     st.last_current = current;
     let show_pauses = st.show_pauses || st.filter == Filter::Pauses;
@@ -1685,6 +1695,14 @@ fn lay(app: &FilmcraftApp, ui: &egui::Ui, list: Rect, st: &mut TranscriptUi, cx:
 /// The paragraphs: speaker, timecodes, words.
 fn paragraphs(app: &mut FilmcraftApp, ui: &mut egui::Ui, list: Rect, st: &mut TranscriptUi, cx: &Shown, out: &mut Asked) {
     ui.painter().rect_filled(list, 3.0, Tokens::of(ui).app_bg);
+    // Under the words, as the Timeline is: a view that has the keyboard and leaves the arrows, Space and the
+    // letters to the app's shortcuts. With no widget focused the arrows would be the Timeline's.
+    let under = ui.interact(list, list_id(), Sense::click());
+    crate::framework::host_canvas(ui.ctx(), under.id);
+    if under.clicked() {
+        app.ui.focused = PanelKind::Text;
+        take_keyboard(ui);
+    }
     let lay = lay(app, ui, list, st, cx);
     let marks = lay.show_pauses;
     st.sizes.keep_for(SizesFor {
@@ -1706,7 +1724,7 @@ fn paragraphs(app: &mut FilmcraftApp, ui: &mut egui::Ui, list: Rect, st: &mut Tr
             let view = ui.clip_rect().expand(DRAW_MARGIN);
             let per_word = st.sizes.per_word(&cx.content.paragraphs, lay.size);
             for (pi, pr) in cx.content.paragraphs.iter().enumerate() {
-                if st.filter == Filter::Speakers && cx.content.words[pr.start].speaker != st.speaker {
+                if st.filter == Filter::Speakers && cx.content.words()[pr.start].speaker != st.speaker {
                     continue;
                 }
                 // the paragraph being corrected keeps its text field, and the one the list
@@ -1813,7 +1831,7 @@ fn mover(ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &Shown, lay: &Lay, out: &
         return;
     }
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    let gap = lay.pointer.and_then(|p| drop_gap(&out.drawn, p, cx.content.words.len()));
+    let gap = lay.pointer.and_then(|p| drop_gap(&out.drawn, p, cx.content.words().len()));
     let at = gap.map(|(at, _, _)| at).filter(|at| !(a..=b + 1).contains(at));
     if let (Some(at), Some((_, x, y))) = (at, gap) {
         // the cut point: a thin blue line between the words
@@ -1850,9 +1868,8 @@ fn drop_gap(drawn: &[(usize, Rect)], p: egui::Pos2, n: usize) -> Option<(usize, 
 
 /// Draw paragraph `pi`; returns the room it took.
 fn paragraph(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &Shown, lay: &Lay, out: &mut Asked, pi: usize) -> egui::Vec2 {
-    let t = Tokens::of(ui);
     let pr = cx.content.paragraphs[pi].clone();
-    let words = &cx.content.words;
+    let words = cx.content.words();
     let times = lay.times(words[pr.start].start, words[pr.end - 1].end);
     ui.horizontal_top(|ui| {
         if lay.wide {
@@ -1919,7 +1936,7 @@ fn speaker_color(cx: &Shown, name: &str) -> Color32 {
 /// renames the speaker everywhere or removes it.
 fn speaker_label(ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &Shown, out: &mut Asked, pi: usize) {
     let t = Tokens::of(ui);
-    let name = cx.content.words[cx.content.paragraphs[pi].start].speaker.clone();
+    let name = cx.content.words()[cx.content.paragraphs[pi].start].speaker.clone();
     let label = name.as_deref().unwrap_or(tl!("Speaker"));
     let resp = ui
         .horizontal(|ui| {
@@ -1945,7 +1962,7 @@ fn speaker_menu(ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &Shown, out: &mut 
         st.speaker_menu_pi = Some(pi);
     }
     let pr = &cx.content.paragraphs[pi];
-    let name = cx.content.words[pr.start].speaker.clone();
+    let name = cx.content.words()[pr.start].speaker.clone();
     let give = |speaker: &str| ("transcript.setSpeaker".to_string(), cx.with_item(json!({"from": pr.start, "to": pr.end - 1, "speaker": speaker})));
     for s in &cx.menu_speakers {
         let r = ui.selectable_label(name.as_ref() == Some(s), s);
@@ -2040,7 +2057,7 @@ fn result_fill(t: &Tokens, filter: Filter, cx: &Shown, i: usize) -> Option<Color
 
 fn word(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &Shown, lay: &Lay, out: &mut Asked, i: usize) {
     let t = Tokens::of(ui);
-    let w = &cx.content.words[i];
+    let w = &cx.content.words()[i];
     let filler = st.show_fillers && cx.content.filler[i];
     let section = lay.tint.get(i).copied().flatten();
     let tint = section.map(|k| lay.marks[k].fill);
@@ -2072,7 +2089,8 @@ fn word(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &S
     // broken over two lines: one that does not fit starts the next line whole, so its rectangle
     // (what a click, a drag and the element list test) covers that word and no other
     let cursor = ui.cursor().min;
-    let resp = ui.add(egui::Label::new(text).selectable(false).wrap_mode(egui::TextWrapMode::Extend).sense(Sense::click_and_drag()));
+    // Not a keyboard stop of its own: Tab would stop at every word. A click gives the list the keyboard.
+    let resp = ui.add(egui::Label::new(text).selectable(false).wrap_mode(egui::TextWrapMode::Extend).sense(Sense::CLICK | Sense::DRAG));
     let visible = resp.rect.intersects(ui.clip_rect().expand(DRAW_MARGIN));
     // a section reads as one band: its tint goes on across the space between two of its words
     // on one line (not over a pause mark or a marker drawn between them)
@@ -2114,10 +2132,12 @@ fn word(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &S
         && let Some(x) = section.and_then(|k| cx.sections.iter().find(|x| x.marker.id == lay.marks[k].marker.id))
     {
         app.ui.focused = PanelKind::Text;
+        take_keyboard(ui);
         // Option+click on a section's words selects the whole section
         select_section(cx, x, out);
     } else if resp.clicked() {
         app.ui.focused = PanelKind::Text;
+        take_keyboard(ui);
         let shift = ui.input(|inp| inp.modifiers.shift);
         out.new_sel = Some(match (shift, cx.sel) {
             (true, Some((a, _))) => (a, i),
@@ -2126,6 +2146,7 @@ fn word(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &S
         out.commit_sel = true;
     } else if resp.drag_started() {
         app.ui.focused = PanelKind::Text;
+        take_keyboard(ui);
         st.drag_anchor = Some(i);
         out.new_sel = Some((i, i));
     } else if let (true, Some(a), Some(p)) = (lay.dragging, st.drag_anchor, lay.pointer)
@@ -2134,6 +2155,22 @@ fn word(app: &mut FilmcraftApp, ui: &mut egui::Ui, st: &mut TranscriptUi, cx: &S
         out.new_sel = Some((a, i));
     }
     show_context_menu(ui, &resp, |ui| word_menu(app, ui, cx, lay, out, i));
+}
+
+/// The word list's own widget, which has the keyboard after a click in it.
+fn list_id() -> egui::Id {
+    egui::Id::unique("text-transcript-list")
+}
+
+/// Whether the word list has the keyboard, so the Text panel's own keys are for it.
+pub(crate) fn list_has_keyboard(app: &FilmcraftApp, ctx: &egui::Context) -> bool {
+    app.ui.focused == PanelKind::Text && app.ui.text_tab == "Transcript" && ctx.memory(|m| m.has_focus(list_id()))
+}
+
+/// Gives the word list the keyboard, from the tab strip a click on the Transcript tab left it with or the
+/// Find field: the arrow keys then move and extend the words just selected (`textPanel.*`).
+fn take_keyboard(ui: &egui::Ui) {
+    ui.memory_mut(|m| m.request_focus(list_id()));
 }
 
 /// One entry of the word's right-click menu; true when it was chosen.
@@ -2149,7 +2186,7 @@ fn menu_entry(ui: &mut egui::Ui, id: &str, label: &str) -> bool {
 /// The word's right-click menu. It acts on the selection when the word is in it, else on the word.
 fn word_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, cx: &Shown, lay: &Lay, out: &mut Asked, i: usize) {
     let (a, b) = cx.span().filter(|_| cx.selected(i)).unwrap_or((i, i));
-    let words = &cx.content.words;
+    let words = cx.content.words();
     if menu_entry(ui, "edit", tl!("Correct text")) {
         out.start_edit = Some(i);
     }
@@ -2369,7 +2406,7 @@ fn section_end(ui: &mut egui::Ui, lay: &Lay, k: usize) {
 
 /// Apply what the frame's widgets asked for.
 fn finish(app: &mut FilmcraftApp, ui: &egui::Ui, st: &mut TranscriptUi, cx: &Shown, out: &mut Asked) {
-    let words = &cx.content.words;
+    let words = cx.content.words();
     if let Some(i) = out.clicked_pause {
         let at = cx.pauses.iter().find(|p| p.after == i).map_or(words[i].end, |p| p.start);
         out.actions.push(cx.go(at));
@@ -2510,4 +2547,3 @@ mod tests {
         }
     }
 }
-

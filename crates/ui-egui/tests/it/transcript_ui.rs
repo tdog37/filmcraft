@@ -125,6 +125,22 @@ impl Driver {
     }
 }
 
+fn show_transcript_with_words(d: &mut Driver) {
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.frames(2);
+    d.ok("ui.click", json!({"id": "text.tab.Transcript"}));
+    d.frames(3);
+    let probe = demo_session();
+    let a = probe.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+    let words = ["Hello", "world."]
+        .iter()
+        .enumerate()
+        .map(|(i, w)| json!({"text": w, "start": a.source_in.0 + (i as i64 * filmcraft_time::TICKS_PER_SECOND / 2), "end": a.source_in.0 + (i as i64 * filmcraft_time::TICKS_PER_SECOND / 2) + 1000, "speaker": 0}))
+        .collect::<Vec<_>>();
+    d.ok("engine.execute", json!({"command": "transcript.set", "params": {"item": a.item.0, "transcript": {"language": "en", "words": words}}}));
+    d.frames(3);
+}
+
 #[test]
 fn transcript_tab_selects_and_extracts_words() {
     let mut d = Driver::demo();
@@ -145,6 +161,14 @@ fn transcript_tab_selects_and_extracts_words() {
         .collect();
     d.ok("engine.execute", json!({"command": "transcript.set", "params": {"item": a.item.0, "transcript": {"language": "en", "words": words}}}));
     d.frames(3);
+    let export = d
+        .ok("ui.elements", json!({"prefix": "text.transcript.export"}))
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == "text.transcript.export"))
+        .cloned()
+        .expect("Export Transcript toolbar button");
+    assert_ne!(export["label"], "transcript.export", "the toolbar uses the command title");
+    assert!(export["rect"][2].as_f64().is_some_and(|width| width < 60.0), "the command renders as an icon-sized button: {export}");
     let ids = d.ids("text.transcript.word.");
     assert_eq!(ids.len(), 4, "{ids:?}");
     d.snapshot("words");
@@ -1411,6 +1435,36 @@ fn selected_words_are_moved_with_the_keys() {
     assert!(d.harness.state().ui.status.contains("end"), "{}", d.harness.state().ui.status);
 }
 
+/// A click on a word gives the word list the keyboard, wherever it was (the tab strip after a click on
+/// the Transcript tab, the Find field): the arrows and Home then move and extend the selection, not the
+/// tabs or the playhead's frame, and Space still plays.
+#[test]
+fn the_arrow_keys_follow_a_click_on_a_word() {
+    let (mut d, _) = talk();
+    d.ok("ui.click", json!({"id": "text.tab.Transcript"}));
+    d.frames(2);
+    let key = |d: &mut Driver, key: &str| {
+        d.ok("ui.key", json!({"key": key}));
+        d.frames(3);
+        d.harness.state().ui.transcript_sel
+    };
+    d.click_settle("text.transcript.word.2", 3);
+    assert_eq!(key(&mut d, "Right"), Some((3, 3)));
+    assert_eq!(key(&mut d, "Left"), Some((2, 2)));
+    assert_eq!(key(&mut d, "Shift+Left"), Some((2, 1)));
+    assert_eq!(key(&mut d, "Down"), Some((4, 4)), "the next paragraph");
+    assert_eq!(key(&mut d, "Shift+Right"), Some((4, 5)));
+    assert_eq!(key(&mut d, "Up"), Some((0, 0)));
+    assert_eq!(key(&mut d, "End"), Some((3, 3)));
+    assert_eq!(key(&mut d, "Home"), Some((0, 0)));
+    assert_eq!(d.harness.state().ui.text_tab, "Transcript");
+    let playing = |d: &Driver| d.harness.state().playback.playing;
+    assert!(!playing(&d));
+    d.ok("ui.key", json!({"key": "Space"}));
+    d.frames(1);
+    assert!(playing(&d), "Space plays");
+}
+
 /// A section reads as one band: its tint goes on across the spaces between its words on a line,
 /// and stops where the section does.
 #[test]
@@ -1481,4 +1535,16 @@ fn select_all_source_clipboard_and_unassign_speaker() {
     let paste_res = d.call("ui.menu.invoke", json!({"id": "edit.paste"}));
     assert!(paste_res["error"].as_str().is_some_and(|e| e.contains("not cut")), "{paste_res}");
     assert_eq!(*d.harness.state().session.active_sequence().unwrap(), seq_before);
+}
+
+/// An agent's `engine.execute` without a `path` gets the engine's error; the menu opens the dialog.
+#[test]
+fn transcript_export_without_a_path_errors_for_agents_and_opens_the_dialog_from_the_menu() {
+    let mut d = Driver::demo();
+    show_transcript_with_words(&mut d);
+    let v = d.call("engine.execute", json!({"command": "transcript.export", "params": {}}));
+    assert_eq!(v["ok"], json!(false), "{v}");
+    assert!(d.ids("transcriptExport.ok").is_empty(), "no dialog for an agent call");
+    let opened = d.ok("ui.menu.invoke", json!({"id": "transcript.export", "params": {}}));
+    assert_eq!(opened["dialog"], "transcriptExport", "the menu command opens the export dialog: {opened}");
 }
