@@ -23,6 +23,9 @@ pub(crate) struct Runtime {
     /// The Nightly channel is updated by ArtCraft Launcher, never by this app's updater.
     #[cfg(not(target_arch = "wasm32"))]
     disabled: bool,
+    /// What a manual check answers while the updater is off.
+    #[cfg(not(target_arch = "wasm32"))]
+    disabled_note: &'static str,
     #[cfg(not(target_arch = "wasm32"))]
     check_requested: bool,
     /// The context of the last frame, to wake the UI when a check is queued from a menu callback.
@@ -42,6 +45,8 @@ impl Default for Runtime {
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
             disabled: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            disabled_note: "Updates are managed by ArtCraft Launcher.",
             #[cfg(not(target_arch = "wasm32"))]
             check_requested: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -65,13 +70,21 @@ impl FilmcraftApp {
         self.updates_rt.disabled = true;
         self.updates_rt.startup_check = false;
     }
+
+    /// Turn the updater off in a build made from our own branch: a public release does not have the
+    /// branch's work, so installing one over this app would remove it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn disable_updates_for_own_build(&mut self) {
+        self.disable_updates();
+        self.updates_rt.disabled_note = "This is our own FilmCraft build. It is updated by rebuilding it, not from public releases.";
+    }
 }
 
 pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if app.updates_rt.disabled {
-            return Err("Updates are managed by ArtCraft Launcher.".into());
+            return Err(app.updates_rt.disabled_note.into());
         }
         app.updates_rt.check_requested = true;
         app.updates_rt.manual_window_open = true;
@@ -361,5 +374,16 @@ mod nightly_tests {
         app.set_startup_update_check(true);
         app.disable_updates();
         assert!(super::check(&mut app).unwrap_err().contains("ArtCraft Launcher"));
+    }
+
+    /// The updater replaced our own build with a public release once (2026-12-10): it must stay off,
+    /// also when the start turned the check on first.
+    #[test]
+    fn our_own_build_never_asks_the_stable_updater() {
+        let mut app = crate::FilmcraftApp::new(filmcraft_engine::Session::default());
+        app.set_startup_update_check(true);
+        app.disable_updates_for_own_build();
+        assert!(!app.updates_rt.startup_check && app.updates_rt.disabled);
+        assert!(super::check(&mut app).unwrap_err().contains("our own FilmCraft build"));
     }
 }

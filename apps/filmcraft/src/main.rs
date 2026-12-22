@@ -581,6 +581,8 @@ fn app_creator(
         }
         let mut app = FilmcraftApp::new(session);
         app.set_startup_update_check(session_notice.is_none());
+        // This branch carries work no public release has; the updater would replace the app with one.
+        app.disable_updates_for_own_build();
         if let Some(health) = session_notice {
             // Updated by ArtCraft Launcher, never by the stable updater.
             app.disable_updates();
